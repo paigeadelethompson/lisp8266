@@ -171,7 +171,7 @@ docs/                 language and hardware reference
 ## Development
 
 ```sh
-# host-side unit tests (no board needed) - 256 checks
+# host-side unit tests (no board needed) - 538 checks
 pio run -e native && .pio/build/native/program
 
 # run a Scheme file on the host

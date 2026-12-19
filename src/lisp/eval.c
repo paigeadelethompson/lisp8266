@@ -846,8 +846,12 @@ static value prim_call_cc(value args)
     VPAY(k)[1] = (value)L.eval_depth;
     CONT_VALID(k) = S_TRUE;
 
-    if (setjmp(*CONT_JB(k)) == 0)
-        return lisp_apply(proc, cons(k, S_NIL));
+    if (setjmp(*CONT_JB(k)) == 0) {
+        value r = lisp_apply(proc, cons(k, S_NIL));
+        /* the continuation is only valid during its dynamic extent */
+        CONT_VALID(k) = S_FALSE;
+        return r;
+    }
 
     value v = L.cont_value;
     L.cont_value = S_UNDEF;

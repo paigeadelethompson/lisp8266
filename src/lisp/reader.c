@@ -218,14 +218,18 @@ static value read_list(value port)
             port_read_char(port);
             int n = port_peek_char(port);
             if (!is_delim(n)) {
-                /* it was a symbol like ".foo" or "..." - read the rest */
+                /* it was a token like ".5" or "...": read the rest and
+                   dispatch as a number or symbol */
                 char tok[TOKEN_MAX];
                 tok[0] = '.';
                 int len = read_token(port, tok + 1, (int)sizeof(tok) - 1);
                 if (len < 0)
                     lisp_error("read: token too long");
-                value sym = lisp_intern(tok);
-                value cell = cons(sym, S_NIL);
+                int total = len + 1;
+                value item;
+                if (!lisp_parse_number(tok, (size_t)total, &item))
+                    item = lisp_intern(tok);
+                value cell = cons(item, S_NIL);
                 if (tail == S_NIL) head = cell; else SET_CDR(tail, cell);
                 tail = cell;
                 continue;

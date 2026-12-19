@@ -1,0 +1,26 @@
+# PlatformIO
+.pio/
+.pioenvs/
+.piolibdeps/
+compile_commands.json
+
+# Editors
+.vscode/
+.idea/
+*.swp
+
+# Build outputs
+*.bin
+*.elf
+*.map
+*.hex
+
+# Python
+__pycache__/
+*.pyc
+
+# OS
+.DS_Store
+
+# Core dumps
+*.core

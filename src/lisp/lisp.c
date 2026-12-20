@@ -228,21 +228,23 @@ value make_integer(int64_t n)
 
 value make_error(value msg, value irritants)
 {
-    value e = lisp_alloc(T_ERROR, 4);
+    value e = lisp_alloc(T_ERROR, 5);
     ERR_MSG(e) = msg;
     ERR_IRR(e) = irritants;
     ERR_KIND(e) = lisp_intern("error");
     ERR_LOC(e) = L.current_loc != 0 ? L.current_loc : S_FALSE;
+    ERR_BT(e) = S_FALSE;
     return e;
 }
 
 value make_error_kind(value msg, value irritants, value kind)
 {
-    value e = lisp_alloc(T_ERROR, 4);
+    value e = lisp_alloc(T_ERROR, 5);
     ERR_MSG(e) = msg;
     ERR_IRR(e) = irritants;
     ERR_KIND(e) = kind;
     ERR_LOC(e) = L.current_loc != 0 ? L.current_loc : S_FALSE;
+    ERR_BT(e) = S_FALSE;
     return e;
 }
 
@@ -377,7 +379,6 @@ void lisp_init(void *heap_mem, size_t heap_bytes)
     L.cur_out = S_NIL;
     L.cur_err = S_NIL;
     L.current_loc = S_FALSE;
-    L.cont_value = S_UNDEF;
     L.eval_max_depth = LISP_MAX_DEPTH;
 
     if (!L.stack_top) {

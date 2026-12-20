@@ -108,7 +108,7 @@ version, and a serial file uploader is on the roadmap.)
 An R7RS-small-style Scheme with proper tail calls, closures, the
 `let`-family forms (`let`, `let*`, `letrec`, `letrec*`, `let-values`),
 `cond`/`case`/`do`, quasiquotation, `define-macro` and `syntax-rules`,
-`guard`/`raise`, `call/cc` (escape continuations), `dynamic-wind`, multiple
+`guard`/`raise`, full re-entrant `call/cc`, `dynamic-wind`, multiple
 values, promises, records, parameter objects, string/bytevector/file/console
 ports, and exact/inexact numbers. See
 [docs/scheme.md](docs/scheme.md) for the supported subset and the known
@@ -195,5 +195,5 @@ Implemented but not yet validated on hardware: GPIO/interrupts, ADC, PWM,
 Wi-Fi station/AP/scan, TCP/UDP sockets, DNS, watchdog primitives, light
 sleep.
 
-Not implemented yet: full re-entrant continuations, backtraces on errors,
-TLS, HTTP, mDNS, OTA updates, ESP-NOW, SmartConfig, SD card support.
+Not implemented yet: TLS, HTTP, mDNS, OTA updates, ESP-NOW, SmartConfig,
+SD card support.

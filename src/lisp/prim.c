@@ -1470,88 +1470,6 @@ static value prim_vector_to_string(value args)
 /* Higher-order helpers                                                */
 /* ------------------------------------------------------------------ */
 
-static value prim_map(value args)
-{
-    value proc = ARG(0);
-    value lists = CDR(args);
-    if (lists == S_NIL)
-        lisp_error("map: expected at least one list");
-    value cursors[8];
-    int nlists = 0;
-    for (value l = lists; l != S_NIL && nlists < 8; l = CDR(l))
-        cursors[nlists++] = CAR(l);
-
-    value head = S_NIL, tail = S_NIL;
-    for (;;) {
-        value av[8];
-        int any = 0;
-        for (int i = 0; i < nlists; i++) {
-            if (cursors[i] != S_NIL) {
-                if (!is_pair(cursors[i]))
-                    lisp_error("map: expected proper lists");
-                av[i] = CAR(cursors[i]);
-                cursors[i] = CDR(cursors[i]);
-                any = 1;
-            } else {
-                av[i] = S_UNDEF;
-            }
-        }
-        if (!any)
-            break;
-        for (int i = 0; i < nlists; i++)
-            if (av[i] == S_UNDEF) {
-                any = 0;
-                break;
-            }
-        if (!any)
-            break;
-        value r = lisp_apply_argv(proc, nlists, av);
-        value cell = cons(r, S_NIL);
-        if (tail == S_NIL) head = cell; else SET_CDR(tail, cell);
-        tail = cell;
-    }
-    return head;
-}
-
-static value prim_for_each(value args)
-{
-    value proc = ARG(0);
-    value lists = CDR(args);
-    if (lists == S_NIL)
-        lisp_error("for-each: expected at least one list");
-    value cursors[8];
-    int nlists = 0;
-    for (value l = lists; l != S_NIL && nlists < 8; l = CDR(l))
-        cursors[nlists++] = CAR(l);
-
-    for (;;) {
-        value av[8];
-        int any = 0;
-        for (int i = 0; i < nlists; i++) {
-            if (cursors[i] != S_NIL) {
-                if (!is_pair(cursors[i]))
-                    lisp_error("for-each: expected proper lists");
-                av[i] = CAR(cursors[i]);
-                cursors[i] = CDR(cursors[i]);
-                any = 1;
-            } else {
-                av[i] = S_UNDEF;
-            }
-        }
-        if (!any)
-            break;
-        for (int i = 0; i < nlists; i++)
-            if (av[i] == S_UNDEF) {
-                any = 0;
-                break;
-            }
-        if (!any)
-            break;
-        lisp_apply_argv(proc, nlists, av);
-    }
-    return S_VOID;
-}
-
 static value prim_gensym(value args)
 {
     char buf[24];
@@ -2013,8 +1931,6 @@ static const LispPrim core_prims[] LISP_FLASH = {
     { "string->vector", prim_string_to_vector, 1, 1 },
     { "vector->string", prim_vector_to_string, 1, 1 },
 
-    { "map", prim_map, 2, -1 },
-    { "for-each", prim_for_each, 2, -1 },
     { "gensym", prim_gensym, 0, 0 },
     { "gc", prim_gc, 0, 0 },
 

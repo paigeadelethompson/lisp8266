@@ -46,6 +46,8 @@ static void run_files(int argc, char **argv)
     char anchor;
     lisp_set_stack_top(&anchor);
     size_t heap_bytes = 512 * 1024;
+    const char *henv = getenv("LISP_HEAP");
+    if (henv) heap_bytes = (size_t)strtoul(henv, NULL, 0);
     void *heap = malloc(heap_bytes);
     lisp_init(heap, heap_bytes);
     lisp_core_init();
@@ -69,7 +71,7 @@ int main(int argc, char **argv)
         return 0;
     }
 
-    run_all(96 * 1024);
+    run_all(128 * 1024);
     run_all(256 * 1024);
 
     printf("TOTAL: %d checks, %d failures\n",

@@ -86,6 +86,7 @@ enum {
     T_SYNTAX,
     T_ALIAS,
     T_LOC,
+    T_FRAME,
     T_MAX
 };
 
@@ -125,6 +126,7 @@ enum {
 #define CLO_BODY(v)   VPAY(v)[1]
 #define CLO_ENV(v)    VPAY(v)[2]
 #define CLO_LOC(v)    VPAY(v)[3]
+#define CLO_NAME(v)   VPAY(v)[4]
 
 #define PRIM_DEF(v) ((const LispPrim *)(uintptr_t)VPAY(v)[0])
 
@@ -149,6 +151,7 @@ enum {
 #define ERR_IRR(v) VPAY(v)[1]
 #define ERR_KIND(v) VPAY(v)[2]
 #define ERR_LOC(v) VPAY(v)[3]
+#define ERR_BT(v)  VPAY(v)[4]
 
 /* Source locations: (file line column), file #f when unknown. */
 #define LOC_FILE(v) VPAY(v)[0]
@@ -160,10 +163,10 @@ enum {
 #define PROM_DONE(v) VPAY(v)[2]
 #define PROM_VAL(v)  VPAY(v)[3]
 
-#define CONT_WINDERS(v) VPAY(v)[0]
-#define CONT_DEPTH(v)   ((int)VPAY(v)[1])
-#define CONT_VALID(v)   VPAY(v)[2]
-#define CONT_JB(v)      ((jmp_buf *)(void *)&VPAY(v)[3])
+/* Continuations: captured machine chain, winders and owning run. */
+#define CONT_CHAIN(v)   VPAY(v)[0]
+#define CONT_WINDERS(v) VPAY(v)[1]
+#define CONT_RUN(v)     ((int)VPAY(v)[2])
 
 #define MACRO_CLOSURE(v) VPAY(v)[0]
 
@@ -215,6 +218,21 @@ typedef struct LispHandler {
     int depth;
 } LispHandler;
 
+/* Abstract machine state (see eval.c).  Kept in the runtime context so a
+ * blocked FreeRTOS task can save and restore it. */
+typedef struct Machine {
+    value expr;
+    value env;
+    value val;
+    value proc;
+    value args;
+    value kont;       /* continuation frame chain */
+    int mode;
+    int pending_reason;
+    value pending_k;
+    value pending_val;
+} Machine;
+
 typedef struct Lisp {
     value *heap;                 /* base of the Scheme heap */
     uint32_t heap_words;
@@ -229,7 +247,6 @@ typedef struct Lisp {
     void *stack_top;
     LispHandler *handlers;
     value raised;
-    value cont_value;
     int eval_depth;
     int eval_max_depth;
     value winders;
@@ -238,6 +255,9 @@ typedef struct Lisp {
     value cur_out;
     value cur_err;
     value current_loc;           /* location of the form being evaluated */
+    Machine m;                   /* abstract machine registers */
+    void *run;                   /* innermost machine run (C stack) */
+    int run_counter;
     value *mark_stack;
     uint32_t mark_top;
     uint32_t mark_cap;
@@ -351,7 +371,6 @@ void lisp_write(value v, value port, int display);
 
 value lisp_eval(value expr, value env);
 value lisp_eval_global(value expr);
-value lisp_eval_guard(value expr, value env);
 int lisp_call_guarded(value proc, value *result);
 value lisp_apply(value proc, value args);
 value lisp_apply_argv(value proc, int argc, value *argv);

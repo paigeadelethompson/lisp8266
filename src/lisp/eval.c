@@ -9,8 +9,6 @@
 
 #include "lisp/lisp.h"
 
-value lisp_eval_guard(value expr, value env);
-
 /* ------------------------------------------------------------------ */
 /* Errors                                                             */
 /* ------------------------------------------------------------------ */
@@ -64,18 +62,39 @@ static void unwind_winders(value target)
     }
 }
 
-void lisp_raise(value v)
+static void print_location(value loc, value port)
 {
-    L.raised = v;
-    LispHandler *h = L.handlers;
-    if (h) {
-        unwind_winders(h->winders);
-        L.winders = h->winders;
-        longjmp(h->jb, 1);
+    if (!IS_PTR(loc) || VTYPE(loc) != T_LOC)
+        return;
+    value f = LOC_FILE(loc);
+    if (IS_PTR(f) && VTYPE(f) == T_STRING)
+        port_write_bytes(port, STR_BYTES(f), STR_LEN(f));
+    else
+        port_write_bytes(port, "<unknown>", 9);
+    char buf[32];
+    int n = snprintf(buf, sizeof(buf), ":%d:%d", LOC_LINE(loc), LOC_COL(loc));
+    port_write_bytes(port, buf, (size_t)n);
+}
+
+static void print_procedure(value proc, value port)
+{
+    if (IS_PTR(proc) && VTYPE(proc) == T_CLOSURE) {
+        value name = CLO_NAME(proc);
+        if (IS_PTR(name) && VTYPE(name) == T_SYMBOL)
+            lisp_write(name, port, 1);
+        else
+            port_write_bytes(port, "#<procedure>", 13);
+        value loc = CLO_LOC(proc);
+        if (IS_PTR(loc) && VTYPE(loc) == T_LOC) {
+            port_write_bytes(port, " at ", 4);
+            print_location(loc, port);
+        }
+    } else if (IS_PTR(proc) && VTYPE(proc) == T_PRIMITIVE) {
+        const LispPrim *d = PRIM_DEF(proc);
+        port_write_bytes(port, d->name, strlen(d->name));
+    } else {
+        port_write_bytes(port, "?", 1);
     }
-    /* No handler: print and stop. */
-    lisp_print_error(v, L.cur_err);
-    lisp_plat_fatal();
 }
 
 void lisp_print_error(value err, value port)
@@ -87,20 +106,21 @@ void lisp_print_error(value err, value port)
         lisp_write(err, port, 0);
     port_write_char(port, '\n');
 
-    if (IS_PTR(err) && VTYPE(err) == T_ERROR) {
-        value loc = ERR_LOC(err);
-        if (IS_PTR(loc) && VTYPE(loc) == T_LOC) {
-            port_write_bytes(port, "  at ", 5);
-            value f = LOC_FILE(loc);
-            if (IS_PTR(f) && VTYPE(f) == T_STRING)
-                port_write_bytes(port, STR_BYTES(f), STR_LEN(f));
-            else
-                port_write_bytes(port, "<unknown>", 9);
-            char buf[32];
-            int n = snprintf(buf, sizeof(buf), ":%d:%d\n",
-                             LOC_LINE(loc), LOC_COL(loc));
-            port_write_bytes(port, buf, (size_t)n);
-        }
+    if (!IS_PTR(err) || VTYPE(err) != T_ERROR)
+        return;
+
+    value loc = ERR_LOC(err);
+    if (IS_PTR(loc) && VTYPE(loc) == T_LOC) {
+        port_write_bytes(port, "  at ", 5);
+        print_location(loc, port);
+        port_write_char(port, '\n');
+    }
+    value bt = ERR_BT(err);
+    int n = 0;
+    for (value p = bt; p != S_NIL && n < 10; p = CDR(p), n++) {
+        port_write_bytes(port, "  in ", 5);
+        print_procedure(CAR(p), port);
+        port_write_char(port, '\n');
     }
 }
 /* ------------------------------------------------------------------ */
@@ -576,16 +596,112 @@ static value expand_once(value expr)
 }
 
 /* ------------------------------------------------------------------ */
-/* Procedural core                                                    */
+/* The abstract machine                                                */
 /* ------------------------------------------------------------------ */
+/*
+ * Evaluation uses an explicit continuation chain allocated on the Scheme
+ * heap (a CEK-style machine), so a continuation is ordinary data that can be
+ * captured, stored and entered again any number of times.  The machine
+ * registers live in L so a blocked FreeRTOS task can save and restore them.
+ *
+ * A frame is a T_FRAME object laid out as [tag, next-frame, payload...].
+ * Frames are never mutated after construction, which makes captured
+ * continuations multi-shot.  Every chain ends in a FR_BOTTOM frame tagged
+ * with the id of the run (C-level invocation) that owns it; a continuation
+ * may only be re-entered while its run is still on the C stack.
+ */
+
+enum {
+    M_EVAL = 0,
+    M_APPLY,
+    M_RETURN,
+    M_DONE
+};
+
+enum {
+    FR_BOTTOM = 0,
+    FR_IF,           /* 0 consequent  1 alternate list  2 env */
+    FR_SEQ,          /* 0 remaining body  1 env */
+    FR_OP,           /* 0 args  1 env */
+    FR_ARGS,         /* 0 proc  1 reversed args  2 remaining  3 env */
+    FR_SET,          /* 0 name  1 env */
+    FR_DEFINE,       /* 0 name  1 env */
+    FR_DEFINE_MACRO, /* 0 name  1 env */
+    FR_GUARD,        /* 0 clauses  1 var  2 env  3 winders */
+    FR_DW_ENTER,     /* 0 winder  1 thunk */
+    FR_DW_THUNK,     /* 0 winder */
+    FR_DW_AFTER,     /* 0 result */
+    FR_REWIND,       /* 0 leave  1 enter  2 target  3 value  4 action  5 cont */
+    FR_CWV,          /* 0 consumer */
+    FR_MAP,          /* 0 proc  1 cursors  2 reversed result  3 foreach? */
+    FR_FORCE,        /* 0 promise */
+    FR_LOAD,         /* 0 port  1 file name */
+    FR_CALL          /* 0 procedure (backtrace marker; tail calls replace it) */
+};
+
+enum { ACT_RETURN = 0, ACT_RAISE };
+enum { PENDING_NONE = 0, PENDING_RAISE, PENDING_CONT };
+
+#define FRAME_TAG(v)  ((int)FIXNUM_VAL(VPAY(v)[0]))
+#define FRAME_NEXT(v) VPAY(v)[1]
+#define FRAME_X(v, i) VPAY(v)[2 + (i)]
+
+typedef struct MachineRun {
+    struct MachineRun *prev;
+    int id;
+    int eval_depth;
+    jmp_buf jb;
+    Machine suspended;      /* state of the enclosing run while this one runs */
+} MachineRun;
+
+#define CURRENT_RUN ((MachineRun *)L.run)
+
+static value make_frame(int tag, value next, int fields)
+{
+    value f = lisp_alloc(T_FRAME, (uint32_t)(2 + fields));
+    VPAY(f)[0] = FIXNUM(tag);
+    VPAY(f)[1] = next;
+    for (int i = 0; i < fields; i++)
+        VPAY(f)[2 + i] = S_UNDEF;
+    return f;
+}
+
+static void set_eval(value expr, value env)
+{
+    L.m.expr = expr;
+    L.m.env = env;
+    L.m.mode = M_EVAL;
+}
+
+static void set_apply(value proc, value args)
+{
+    L.m.proc = proc;
+    L.m.args = args;
+    L.m.mode = M_APPLY;
+}
+
+static void set_return(value v)
+{
+    L.m.val = v;
+    L.m.mode = M_RETURN;
+}
+
+static int memq_list(value x, value list)
+{
+    for (; list != S_NIL; list = CDR(list))
+        if (CAR(list) == x)
+            return 1;
+    return 0;
+}
 
 static value make_closure(value params, value body, value env)
 {
-    value c = lisp_alloc(T_CLOSURE, 4);
+    value c = lisp_alloc(T_CLOSURE, 5);
     CLO_PARAMS(c) = params;
     CLO_BODY(c) = body;
     CLO_ENV(c) = env;
     CLO_LOC(c) = L.current_loc;
+    CLO_NAME(c) = S_FALSE;
     return c;
 }
 
@@ -604,73 +720,7 @@ static int is_define_form(value f)
     return is_pair(f) && CAR(f) == S_DEFINE;
 }
 
-static value eval_define(value expr, value env)
-{
-    value target = CAR(CDR(expr));
-    value name = is_pair(target) ? CAR(target) : target;
-
-    /* A definition is only allowed at the top level or in a body whose
-     * leading definitions were pre-scanned into a frame; otherwise it is
-     * an error (R7RS) instead of silently polluting the global env. */
-    if (env != S_NIL) {
-        value owner;
-        if (env_find(name, env, &owner) < 0) {
-            char buf[48];
-            sym_to_cbuf(name, buf, sizeof(buf));
-            lisp_error("definition in expression context: %s", buf);
-        }
-    }
-
-    if (is_pair(target)) {
-        value params = CDR(target);
-        value lam = cons(S_LAMBDA, cons(params, CDR(CDR(expr))));
-        value v = lisp_eval(lam, env);
-        lisp_env_define(env, name, v);
-    } else {
-        value rest = CDR(CDR(expr));
-        value v = rest == S_NIL ? S_VOID : lisp_eval(CAR(rest), env);
-        lisp_env_define(env, target, v);
-    }
-    return S_VOID;
-}
-
-static value prescan_defines(value body, value env)
-{
-    int count = 0;
-    value p = body;
-    while (is_pair(p) && is_define_form(CAR(p))) {
-        count++;
-        p = CDR(p);
-    }
-    if (!count)
-        return env;
-
-    value newenv = lisp_env_new(env, count);
-    p = body;
-    for (int i = 0; i < count; i++, p = CDR(p)) {
-        value target = CAR(CDR(CAR(p)));
-        value name = is_pair(target) ? CAR(target) : target;
-        ENV_SYM(newenv, i) = name;
-        ENV_VAL(newenv, i) = S_UNBOUND;
-    }
-    return newenv;
-}
-
-static value eval_sequence(value body, value env)
-{
-    env = prescan_defines(body, env);
-    value result = S_VOID;
-    while (body != S_NIL) {
-        value form = CAR(body);
-        if (is_define_form(form))
-            eval_define(form, env);
-        else
-            result = lisp_eval(form, env);
-        body = CDR(body);
-    }
-    return result;
-}
-
+/* Bind a closure's formals to the actual arguments in a new frame. */
 static value bind_closure(value clo, value args)
 {
     value params = CLO_PARAMS(clo);
@@ -704,47 +754,939 @@ static value bind_closure(value clo, value args)
     return env;
 }
 
-static value invoke_continuation(value k, value val)
+/* Pre-scan leading internal definitions into a frame so they are in scope
+ * for the whole body (letrec* semantics). */
+static value prescan_defines(value body, value env)
 {
-    if (!TRUTHY(CONT_VALID(k)))
-        lisp_error("continuation invoked outside its dynamic extent");
-    CONT_VALID(k) = S_FALSE;
-    unwind_winders(CONT_WINDERS(k));
-    L.winders = CONT_WINDERS(k);
-    L.cont_value = val;
-    L.eval_depth = CONT_DEPTH(k);
-    longjmp(*CONT_JB(k), 1);
+    int count = 0;
+    value p = body;
+    while (is_pair(p) && is_define_form(CAR(p))) {
+        count++;
+        p = CDR(p);
+    }
+    if (!count)
+        return env;
+
+    value newenv = lisp_env_new(env, count);
+    p = body;
+    for (int i = 0; i < count; i++, p = CDR(p)) {
+        value target = CAR(CDR(CAR(p)));
+        value name = is_pair(target) ? CAR(target) : target;
+        ENV_SYM(newenv, i) = name;
+        ENV_VAL(newenv, i) = S_UNBOUND;
+    }
+    return newenv;
 }
 
-static value call_prim(value proc, value args)
+/* Evaluate a body: the first form now, the rest through FR_SEQ frames. */
+static void start_body(value body, value env)
 {
-    const LispPrim *d = PRIM_DEF(proc);
-    int argc = lisp_list_length(args);
-    if (argc < 0)
-        lisp_error("%s: improper argument list", d->name);
-    if (argc < d->min_args || (d->max_args >= 0 && argc > d->max_args))
-        lisp_error("%s: wrong number of arguments (%d)", d->name, argc);
-    return d->fn(args);
+    if (body == S_NIL) {
+        set_return(S_VOID);
+        return;
+    }
+    if (CDR(body) != S_NIL) {
+        value k = make_frame(FR_SEQ, L.m.kont, 2);
+        FRAME_X(k, 0) = CDR(body);
+        FRAME_X(k, 1) = env;
+        L.m.kont = k;
+    }
+    set_eval(CAR(body), env);
+}
+
+static void continue_seq(value rest, value env)
+{
+    if (rest == S_NIL) {
+        set_return(S_VOID);
+        return;
+    }
+    if (CDR(rest) != S_NIL) {
+        value k = make_frame(FR_SEQ, L.m.kont, 2);
+        FRAME_X(k, 0) = CDR(rest);
+        FRAME_X(k, 1) = env;
+        L.m.kont = k;
+    }
+    set_eval(CAR(rest), env);
+}
+
+/* ------------------------------------------------------------------ */
+/* Machine steps                                                       */
+/* ------------------------------------------------------------------ */
+
+static void machine_call_cc(value args);
+static void machine_apply_prim(value args);
+static void machine_dynamic_wind(value args);
+static void machine_cwv(value args);
+static void machine_map(value args, int foreach);
+static void machine_force(value args);
+static void machine_eval(value args);
+static void machine_load(value args);
+static void rewind_step(value f);
+static void map_step(value proc, value cursors, value rev, int foreach);
+static void load_step(value port, value fname, value last);
+static void start_rewind(value target, value target_w, value val, int action,
+                         value cont);
+
+static value prim_apply(value args);
+static value prim_call_cc(value args);
+static value prim_dynamic_wind(value args);
+static value prim_call_with_values(value args);
+static value prim_map(value args);
+static value prim_for_each(value args);
+static value prim_force(value args);
+static value prim_eval(value args);
+static value prim_load(value args);
+
+static void eval_define_step(value expr, value env)
+{
+    value target = CAR(CDR(expr));
+    if (is_pair(target)) {
+        value clo = make_closure(CDR(target), CDR(CDR(expr)), env);
+        CLO_NAME(clo) = CAR(target);
+        lisp_env_define(env, CAR(target), clo);
+        set_return(S_VOID);
+        return;
+    }
+    /* A definition is only allowed at the top level or in a body whose
+     * leading definitions were pre-scanned into a frame (R7RS). */
+    if (env != S_NIL) {
+        value owner;
+        if (env_find(target, env, &owner) < 0) {
+            char buf[48];
+            sym_to_cbuf(target, buf, sizeof(buf));
+            lisp_error("definition in expression context: %s", buf);
+        }
+    }
+    value rest = CDR(CDR(expr));
+    if (rest == S_NIL) {
+        lisp_env_define(env, target, S_VOID);
+        set_return(S_VOID);
+        return;
+    }
+    value k = make_frame(FR_DEFINE, L.m.kont, 2);
+    FRAME_X(k, 0) = target;
+    FRAME_X(k, 1) = env;
+    L.m.kont = k;
+    set_eval(CAR(rest), env);
+}
+
+static void eval_define_macro_step(value expr, value env)
+{
+    value target = CAR(CDR(expr));
+    if (is_pair(target)) {
+        value clo = make_closure(CDR(target), CDR(CDR(expr)), env);
+        value m = lisp_alloc(T_MACRO, 1);
+        MACRO_CLOSURE(m) = clo;
+        lisp_env_define(env, CAR(target), m);
+        set_return(S_VOID);
+        return;
+    }
+    value k = make_frame(FR_DEFINE_MACRO, L.m.kont, 2);
+    FRAME_X(k, 0) = target;
+    FRAME_X(k, 1) = env;
+    L.m.kont = k;
+    set_eval(CAR(CDR(expr)), env);
+}
+
+static void eval_step(void)
+{
+    value expr = L.m.expr;
+    value env = L.m.env;
+    int expansions = 0;
+
+    while (is_pair(expr)) {
+        value expanded = expand_once(expr);
+        if (expanded == expr)
+            break;
+        if (++expansions > 1000)
+            lisp_error("macro expansion limit exceeded");
+        expr = expanded;
+    }
+
+    if (!is_pair(expr)) {
+        if (IS_PTR(expr) && VTYPE(expr) == T_SYMBOL)
+            set_return(lisp_env_lookup(expr, env));
+        else
+            set_return(expr);
+        return;
+    }
+
+    value head = CAR(expr);
+    if (IS_PTR(head) && VTYPE(head) == T_SYMBOL) {
+        value kw = lisp_resolve_id(head);
+        if (kw == S_QUOTE) {
+            set_return(strip_aliases(CAR(CDR(expr))));
+            return;
+        }
+        if (kw == S_IF) {
+            value k = make_frame(FR_IF, L.m.kont, 3);
+            FRAME_X(k, 0) = CAR(CDR(CDR(expr)));
+            FRAME_X(k, 1) = CDR(CDR(CDR(expr)));
+            FRAME_X(k, 2) = env;
+            L.m.kont = k;
+            set_eval(CAR(CDR(expr)), env);
+            return;
+        }
+        if (kw == S_LAMBDA) {
+            set_return(make_closure(CAR(CDR(expr)), CDR(CDR(expr)), env));
+            return;
+        }
+        if (kw == S_DEFINE) {
+            eval_define_step(expr, env);
+            return;
+        }
+        if (kw == S_SET) {
+            value k = make_frame(FR_SET, L.m.kont, 2);
+            FRAME_X(k, 0) = CAR(CDR(expr));
+            FRAME_X(k, 1) = env;
+            L.m.kont = k;
+            set_eval(CAR(CDR(CDR(expr))), env);
+            return;
+        }
+        if (kw == S_BEGIN) {
+            start_body(CDR(expr), env);
+            return;
+        }
+        if (kw == S_DEFINE_MACRO) {
+            eval_define_macro_step(expr, env);
+            return;
+        }
+        if (kw == S_DEFINE_SYNTAX) {
+            value name = CAR(CDR(expr));
+            value sx = lisp_make_syntax(CAR(CDR(CDR(expr))), env);
+            lisp_env_define(env, name, sx);
+            set_return(S_VOID);
+            return;
+        }
+        if (kw == S_GUARD) {
+            value spec = CAR(CDR(expr));
+            value body = CDR(CDR(expr));
+            value k = make_frame(FR_GUARD, L.m.kont, 4);
+            FRAME_X(k, 0) = CDR(spec);
+            FRAME_X(k, 1) = CAR(spec);
+            FRAME_X(k, 2) = env;
+            FRAME_X(k, 3) = L.winders;
+            L.m.kont = k;
+            start_body(body, prescan_defines(body, env));
+            return;
+        }
+        if (kw == S_DELAY) {
+            set_return(make_promise(CAR(CDR(expr)), env));
+            return;
+        }
+    }
+
+    /* application */
+    value k = make_frame(FR_OP, L.m.kont, 2);
+    FRAME_X(k, 0) = CDR(expr);
+    FRAME_X(k, 1) = env;
+    L.m.kont = k;
+    set_eval(head, env);
+}
+
+static void apply_step(void)
+{
+    value proc = L.m.proc;
+    value args = L.m.args;
+
+    if (!IS_PTR(proc))
+        lisp_error("attempt to call a non-procedure");
+
+    switch (VTYPE(proc)) {
+    case T_PRIMITIVE: {
+        const LispPrim *d = PRIM_DEF(proc);
+        int argc = lisp_list_length(args);
+        if (argc < 0)
+            lisp_error("%s: improper argument list", d->name);
+        if (argc < d->min_args || (d->max_args >= 0 && argc > d->max_args))
+            lisp_error("%s: wrong number of arguments (%d)", d->name, argc);
+
+        /* Procedures that manipulate the machine state directly. */
+        if (d->fn == prim_call_cc) { machine_call_cc(args); return; }
+        if (d->fn == prim_apply) { machine_apply_prim(args); return; }
+        if (d->fn == prim_dynamic_wind) { machine_dynamic_wind(args); return; }
+        if (d->fn == prim_call_with_values) { machine_cwv(args); return; }
+        if (d->fn == prim_map) { machine_map(args, 0); return; }
+        if (d->fn == prim_for_each) { machine_map(args, 1); return; }
+        if (d->fn == prim_force) { machine_force(args); return; }
+        if (d->fn == prim_eval) { machine_eval(args); return; }
+        if (d->fn == prim_load) { machine_load(args); return; }
+
+        set_return(d->fn(args));
+        return;
+    }
+    case T_CLOSURE: {
+        /* Backtrace marker.  A FR_CALL on top of the chain means this call is
+         * in tail position, so it replaces the marker instead of growing. */
+        if (L.m.kont != S_NIL && FRAME_TAG(L.m.kont) == FR_CALL)
+            L.m.kont = make_frame(FR_CALL, FRAME_NEXT(L.m.kont), 1);
+        else
+            L.m.kont = make_frame(FR_CALL, L.m.kont, 1);
+        FRAME_X(L.m.kont, 0) = proc;
+
+        value env = bind_closure(proc, args);
+        value body = CLO_BODY(proc);
+        env = prescan_defines(body, env);
+        start_body(body, env);
+        return;
+    }
+    case T_CONTINUATION: {
+        if (lisp_list_length(args) != 1)
+            lisp_error("continuation: expected 1 argument");
+        start_rewind(CONT_CHAIN(proc), CONT_WINDERS(proc), CAR(args),
+                     ACT_RETURN, proc);
+        return;
+    }
+    default:
+        lisp_error("attempt to call a non-procedure");
+    }
+}
+
+static void return_step(void)
+{
+    value val = L.m.val;
+    value k = L.m.kont;
+
+    switch (FRAME_TAG(k)) {
+    case FR_BOTTOM:
+        L.m.mode = M_DONE;
+        return;
+
+    case FR_IF: {
+        L.m.kont = FRAME_NEXT(k);
+        value env = FRAME_X(k, 2);
+        if (TRUTHY(val)) {
+            set_eval(FRAME_X(k, 0), env);
+        } else {
+            value alt = FRAME_X(k, 1);
+            if (alt == S_NIL)
+                set_return(S_VOID);
+            else
+                set_eval(CAR(alt), env);
+        }
+        return;
+    }
+
+    case FR_SEQ: {
+        value rest = FRAME_X(k, 0);
+        value env = FRAME_X(k, 1);
+        L.m.kont = FRAME_NEXT(k);
+        continue_seq(rest, env);
+        return;
+    }
+
+    case FR_OP: {
+        value args = FRAME_X(k, 0);
+        value env = FRAME_X(k, 1);
+        L.m.kont = FRAME_NEXT(k);
+        if (args == S_NIL) {
+            set_apply(val, S_NIL);
+        } else {
+            value nk = make_frame(FR_ARGS, L.m.kont, 4);
+            FRAME_X(nk, 0) = val;
+            FRAME_X(nk, 1) = S_NIL;
+            FRAME_X(nk, 2) = args;
+            FRAME_X(nk, 3) = env;
+            L.m.kont = nk;
+            set_eval(CAR(args), env);
+        }
+        return;
+    }
+
+    case FR_ARGS: {
+        value proc = FRAME_X(k, 0);
+        value got = cons(val, FRAME_X(k, 1));
+        value rest = CDR(FRAME_X(k, 2));
+        value env = FRAME_X(k, 3);
+        L.m.kont = FRAME_NEXT(k);
+        if (rest == S_NIL) {
+            set_apply(proc, reverse_list(got));
+        } else {
+            value nk = make_frame(FR_ARGS, L.m.kont, 4);
+            FRAME_X(nk, 0) = proc;
+            FRAME_X(nk, 1) = got;
+            FRAME_X(nk, 2) = rest;
+            FRAME_X(nk, 3) = env;
+            L.m.kont = nk;
+            set_eval(CAR(rest), env);
+        }
+        return;
+    }
+
+    case FR_SET: {
+        value name = FRAME_X(k, 0);
+        value env = FRAME_X(k, 1);
+        L.m.kont = FRAME_NEXT(k);
+        lisp_env_set(name, val, env);
+        set_return(S_VOID);
+        return;
+    }
+
+    case FR_DEFINE: {
+        value name = FRAME_X(k, 0);
+        value env = FRAME_X(k, 1);
+        L.m.kont = FRAME_NEXT(k);
+        if (IS_PTR(val) && VTYPE(val) == T_CLOSURE && CLO_NAME(val) == S_FALSE &&
+            IS_PTR(name) && VTYPE(name) == T_SYMBOL)
+            CLO_NAME(val) = name;
+        lisp_env_define(env, name, val);
+        set_return(S_VOID);
+        return;
+    }
+
+    case FR_DEFINE_MACRO: {
+        value name = FRAME_X(k, 0);
+        value env = FRAME_X(k, 1);
+        L.m.kont = FRAME_NEXT(k);
+        if (!IS_PTR(val) || VTYPE(val) != T_CLOSURE)
+            lisp_error("define-macro: expected a procedure");
+        value m = lisp_alloc(T_MACRO, 1);
+        MACRO_CLOSURE(m) = val;
+        lisp_env_define(env, name, m);
+        set_return(S_VOID);
+        return;
+    }
+
+    case FR_GUARD:
+        L.m.kont = FRAME_NEXT(k);
+        set_return(val);
+        return;
+
+    case FR_DW_ENTER: {
+        value w = FRAME_X(k, 0);
+        value thunk = FRAME_X(k, 1);
+        L.winders = cons(w, L.winders);
+        value nk = make_frame(FR_DW_THUNK, FRAME_NEXT(k), 1);
+        FRAME_X(nk, 0) = w;
+        L.m.kont = nk;
+        set_apply(thunk, S_NIL);
+        return;
+    }
+
+    case FR_DW_THUNK: {
+        value w = FRAME_X(k, 0);
+        L.winders = CDR(L.winders);
+        value nk = make_frame(FR_DW_AFTER, FRAME_NEXT(k), 1);
+        FRAME_X(nk, 0) = val;
+        L.m.kont = nk;
+        set_apply(CDR(w), S_NIL);
+        return;
+    }
+
+    case FR_DW_AFTER:
+        L.m.kont = FRAME_NEXT(k);
+        set_return(FRAME_X(k, 0));
+        return;
+
+    case FR_REWIND:
+        rewind_step(k);
+        return;
+
+    case FR_CALL:
+        L.m.kont = FRAME_NEXT(k);
+        set_return(val);
+        return;
+
+    case FR_CWV: {
+        value consumer = FRAME_X(k, 0);
+        L.m.kont = FRAME_NEXT(k);
+        value arglist = S_NIL;
+        if (IS_PTR(val) && VTYPE(val) == T_VALUES) {
+            int n = (int)VALUES_COUNT(val);
+            for (int i = n - 1; i >= 0; i--)
+                arglist = cons(VALUES_REF(val, i), arglist);
+        } else {
+            arglist = cons(val, S_NIL);
+        }
+        set_apply(consumer, arglist);
+        return;
+    }
+
+    case FR_MAP: {
+        value proc = FRAME_X(k, 0);
+        value cursors = FRAME_X(k, 1);
+        value rev = FRAME_X(k, 2);
+        int foreach = (int)FIXNUM_VAL(FRAME_X(k, 3));
+        L.m.kont = FRAME_NEXT(k);
+        if (!foreach)
+            rev = cons(val, rev);
+        map_step(proc, cursors, rev, foreach);
+        return;
+    }
+
+    case FR_FORCE: {
+        value p = FRAME_X(k, 0);
+        L.m.kont = FRAME_NEXT(k);
+        PROM_VAL(p) = val;
+        PROM_DONE(p) = S_TRUE;
+        set_return(val);
+        return;
+    }
+
+    case FR_LOAD: {
+        value port = FRAME_X(k, 0);
+        value fname = FRAME_X(k, 1);
+        L.m.kont = FRAME_NEXT(k);
+        load_step(port, fname, val);
+        return;
+    }
+
+    default:
+        lisp_error("corrupt continuation");
+    }
+}
+
+static void machine_loop(void)
+{
+    static uint32_t safe_counter;
+
+    for (;;) {
+        if ((++safe_counter & 0x3FFu) == 0) {
+            if (lisp_plat_break_requested())
+                lisp_error("interrupted");
+            lisp_plat_idle();
+        }
+        switch (L.m.mode) {
+        case M_EVAL:
+            eval_step();
+            break;
+        case M_APPLY:
+            apply_step();
+            break;
+        case M_RETURN:
+            return_step();
+            break;
+        default:
+            return;
+        }
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Machine-native primitives                                           */
+/* ------------------------------------------------------------------ */
+
+static void machine_call_cc(value args)
+{
+    value proc = CAR(args);
+    value k = lisp_alloc(T_CONTINUATION, 3);
+    CONT_CHAIN(k) = L.m.kont;
+    CONT_WINDERS(k) = L.winders;
+    VPAY(k)[2] = (value)(CURRENT_RUN ? CURRENT_RUN->id : 0);
+    set_apply(proc, cons(k, S_NIL));
+}
+
+static void machine_apply_prim(value args)
+{
+    value proc = CAR(args);
+    value rest = CDR(args);
+    if (rest == S_NIL)
+        lisp_error("apply: expected at least one argument list");
+
+    value head = S_NIL, tail = S_NIL;
+    value p = rest;
+    while (CDR(p) != S_NIL) {
+        value cell = cons(CAR(p), S_NIL);
+        if (tail == S_NIL) head = cell; else SET_CDR(tail, cell);
+        tail = cell;
+        p = CDR(p);
+    }
+    value last = CAR(p);
+    if (lisp_list_length(last) < 0)
+        lisp_error("apply: last argument must be a proper list");
+    set_apply(proc, append2(head, last));
+}
+
+static void machine_dynamic_wind(value args)
+{
+    value before = CAR(args);
+    value thunk = CAR(CDR(args));
+    value after = CAR(CDR(CDR(args)));
+    value w = cons(before, after);
+    value k = make_frame(FR_DW_ENTER, L.m.kont, 2);
+    FRAME_X(k, 0) = w;
+    FRAME_X(k, 1) = thunk;
+    L.m.kont = k;
+    set_apply(before, S_NIL);
+}
+
+static void machine_cwv(value args)
+{
+    value producer = CAR(args);
+    value consumer = CAR(CDR(args));
+    value k = make_frame(FR_CWV, L.m.kont, 1);
+    FRAME_X(k, 0) = consumer;
+    L.m.kont = k;
+    set_apply(producer, S_NIL);
+}
+
+static void map_step(value proc, value cursors, value rev, int foreach)
+{
+    value arglist = S_NIL, atail = S_NIL;
+    value next = S_NIL, ntail = S_NIL;
+
+    for (value c = cursors; c != S_NIL; c = CDR(c)) {
+        value cur = CAR(c);
+        if (cur == S_NIL) {
+            set_return(foreach ? S_VOID : reverse_list(rev));
+            return;
+        }
+        if (!is_pair(cur))
+            lisp_error("%s: expected proper lists", foreach ? "for-each" : "map");
+        value a = cons(CAR(cur), S_NIL);
+        if (atail == S_NIL) arglist = a; else SET_CDR(atail, a);
+        atail = a;
+        value n = cons(CDR(cur), S_NIL);
+        if (ntail == S_NIL) next = n; else SET_CDR(ntail, n);
+        ntail = n;
+    }
+
+    value k = make_frame(FR_MAP, L.m.kont, 4);
+    FRAME_X(k, 0) = proc;
+    FRAME_X(k, 1) = next;
+    FRAME_X(k, 2) = rev;
+    FRAME_X(k, 3) = FIXNUM(foreach);
+    L.m.kont = k;
+    set_apply(proc, arglist);
+}
+
+static void machine_map(value args, int foreach)
+{
+    value proc = CAR(args);
+    value lists = CDR(args);
+    if (lists == S_NIL)
+        lisp_error("%s: expected at least one list", foreach ? "for-each" : "map");
+    map_step(proc, lists, S_NIL, foreach);
+}
+
+static void machine_force(value args)
+{
+    value p = CAR(args);
+    if (!IS_PTR(p) || VTYPE(p) != T_PROMISE)
+        lisp_error("force: expected a promise");
+    if (TRUTHY(PROM_DONE(p))) {
+        set_return(PROM_VAL(p));
+        return;
+    }
+    value k = make_frame(FR_FORCE, L.m.kont, 1);
+    FRAME_X(k, 0) = p;
+    L.m.kont = k;
+    set_eval(PROM_EXPR(p), PROM_ENV(p));
+}
+
+static void machine_eval(value args)
+{
+    value env = CDR(args) != S_NIL ? CAR(CDR(args)) : S_NIL;
+    set_eval(CAR(args), env);
+}
+
+static void load_step(value port, value fname, value last)
+{
+    int line = 1, col = 1;
+    value form = lisp_read_located(port, &line, &col);
+    if (form == S_EOF) {
+        port_close(port);
+        set_return(last);
+        return;
+    }
+    if (form == S_INCOMPLETE) {
+        port_close(port);
+        lisp_error("load: unexpected end of file");
+    }
+    L.current_loc = make_location(fname, line, col + 1);
+    value k = make_frame(FR_LOAD, L.m.kont, 2);
+    FRAME_X(k, 0) = port;
+    FRAME_X(k, 1) = fname;
+    L.m.kont = k;
+    set_eval(form, S_NIL);
+}
+
+static void machine_load(value args)
+{
+    value pathv = CAR(args);
+    if (!IS_PTR(pathv) || VTYPE(pathv) != T_STRING)
+        lisp_error("load: expected a string path");
+    char path[256];
+    size_t len = STR_LEN(pathv);
+    if (len >= sizeof(path))
+        lisp_error("load: path too long");
+    memcpy(path, STR_BYTES(pathv), len);
+    path[len] = '\0';
+
+    int fd = lisp_plat_open(path, 0, 0);
+    if (fd < 0)
+        lisp_error("load: cannot open %s", path);
+    value port = make_port(PORT_FILE_IN, fd);
+    load_step(port, make_string_cstr(path), S_VOID);
+}
+
+/* ------------------------------------------------------------------ */
+/* Winders and continuation re-entry                                   */
+/* ------------------------------------------------------------------ */
+
+static void start_rewind(value target, value target_w, value val, int action,
+                         value cont)
+{
+    value common = L.winders;
+    while (common != S_NIL && !memq_list(common, target_w))
+        common = CDR(common);
+
+    value enter = S_NIL;
+    for (value w = target_w; w != common; w = CDR(w))
+        enter = cons(CAR(w), enter);
+
+    /* The computation outside the target is abandoned: drop its registers so
+     * the collector can reclaim it (important when unwinding on OOM).  The
+     * continuation chain is left to the caller: it must already point at
+     * something that can handle a further raise. */
+    L.m.expr = S_FALSE;
+    L.m.env = S_NIL;
+    L.m.val = S_UNDEF;
+    L.m.proc = S_FALSE;
+    L.m.args = S_NIL;
+
+    value f = make_frame(FR_REWIND, L.m.kont, 6);
+    FRAME_X(f, 0) = L.winders;   /* winders to leave */
+    FRAME_X(f, 1) = enter;       /* winders to enter, outermost first */
+    FRAME_X(f, 2) = target;
+    FRAME_X(f, 3) = val;
+    FRAME_X(f, 4) = FIXNUM(action);
+    FRAME_X(f, 5) = cont;
+    L.m.kont = f;
+    rewind_step(f);
+}
+
+static void rewind_step(value f)
+{
+    value leave = FRAME_X(f, 0);
+    value enter = FRAME_X(f, 1);
+
+    if (leave != S_NIL) {
+        value w = CAR(leave);
+        L.winders = CDR(leave);
+        value nf = make_frame(FR_REWIND, S_NIL, 6);
+        FRAME_X(nf, 0) = CDR(leave);
+        FRAME_X(nf, 1) = enter;
+        FRAME_X(nf, 2) = FRAME_X(f, 2);
+        FRAME_X(nf, 3) = FRAME_X(f, 3);
+        FRAME_X(nf, 4) = FRAME_X(f, 4);
+        FRAME_X(nf, 5) = FRAME_X(f, 5);
+        L.m.kont = nf;
+        set_apply(CDR(w), S_NIL);
+        return;
+    }
+
+    if (enter != S_NIL) {
+        value w = CAR(enter);
+        L.winders = cons(w, L.winders);
+        value nf = make_frame(FR_REWIND, S_NIL, 6);
+        FRAME_X(nf, 0) = S_NIL;
+        FRAME_X(nf, 1) = CDR(enter);
+        FRAME_X(nf, 2) = FRAME_X(f, 2);
+        FRAME_X(nf, 3) = FRAME_X(f, 3);
+        FRAME_X(nf, 4) = FRAME_X(f, 4);
+        FRAME_X(nf, 5) = FRAME_X(f, 5);
+        L.m.kont = nf;
+        set_apply(CAR(w), S_NIL);
+        return;
+    }
+
+    value target = FRAME_X(f, 2);
+    value val = FRAME_X(f, 3);
+    int action = (int)FIXNUM_VAL(FRAME_X(f, 4));
+
+    if (action == ACT_RAISE) {
+        value g = target;
+        value clauses = FRAME_X(g, 0);
+        value var = FRAME_X(g, 1);
+        value genv = FRAME_X(g, 2);
+        L.winders = FRAME_X(g, 3);
+        L.m.kont = FRAME_NEXT(g);
+        value frame_env = lisp_env_new(genv, 1);
+        ENV_SYM(frame_env, 0) = var;
+        ENV_VAL(frame_env, 0) = val;
+        set_eval(cons(S_COND, clauses), frame_env);
+        return;
+    }
+
+    value k = FRAME_X(f, 5);
+    if (CONT_RUN(k) != CURRENT_RUN->id) {
+        L.m.pending_reason = PENDING_CONT;
+        L.m.pending_k = k;
+        L.m.pending_val = val;
+        longjmp(CURRENT_RUN->jb, 1);
+    }
+    L.m.kont = target;
+    set_return(val);
+}
+
+/* ------------------------------------------------------------------ */
+/* Raises, runs and the public entry points                           */
+/* ------------------------------------------------------------------ */
+
+static void lisp_raise_outer(value v) __attribute__((noreturn));
+
+static void lisp_raise_outer(value v)
+{
+    LispHandler *h = L.handlers;
+    if (h) {
+        unwind_winders(h->winders);
+        L.winders = h->winders;
+        longjmp(h->jb, 1);
+    }
+    lisp_print_error(v, L.cur_err);
+    lisp_plat_fatal();
+}
+
+/* Walk the continuation chain collecting the pending procedure calls
+ * (innermost first) for the error's backtrace. */
+static value capture_backtrace(void)
+{
+    value out = S_NIL, tail = S_NIL;
+    int n = 0;
+    for (value k = L.m.kont; k != S_NIL && n < 16; k = FRAME_NEXT(k)) {
+        if (FRAME_TAG(k) != FR_CALL)
+            continue;
+        value cell = cons(FRAME_X(k, 0), S_NIL);
+        if (tail == S_NIL) out = cell; else SET_CDR(tail, cell);
+        tail = cell;
+        n++;
+    }
+    return out;
+}
+
+static int capturing_bt;
+
+void lisp_raise(value v)
+{
+    L.raised = v;
+    if (IS_PTR(v) && VTYPE(v) == T_ERROR && ERR_BT(v) == S_FALSE && L.run &&
+        !capturing_bt) {
+        capturing_bt = 1;
+        ERR_BT(v) = capture_backtrace();
+        capturing_bt = 0;
+    }
+    if (L.run) {
+        L.m.pending_reason = PENDING_RAISE;
+        longjmp(CURRENT_RUN->jb, 1);
+    }
+    lisp_raise_outer(v);
+}
+
+static int machine_handle_raise(void)
+{
+    value v = L.raised;
+    L.m.pending_reason = PENDING_NONE;
+
+    value g = L.m.kont;
+    while (g != S_NIL && FRAME_TAG(g) != FR_GUARD)
+        g = FRAME_NEXT(g);
+    if (g == S_NIL)
+        return 0;
+
+    L.raised = S_UNDEF;
+    /* Drop the abandoned chain before allocating the unwind frame: under
+     * heap exhaustion the frames above the guard are garbage now. */
+    L.m.kont = FRAME_NEXT(g);
+    start_rewind(g, FRAME_X(g, 3), v, ACT_RAISE, S_FALSE);
+    return 1;
+}
+
+static MachineRun *find_run(int id)
+{
+    for (MachineRun *r = CURRENT_RUN; r; r = r->prev)
+        if (r->id == id)
+            return r;
+    return NULL;
+}
+
+static value machine_run(int mode, value a, value b, value env)
+{
+    MachineRun run;
+
+    if (L.eval_depth >= L.eval_max_depth)
+        lisp_error("evaluation recursion limit exceeded");
+
+    run.prev = CURRENT_RUN;
+    run.id = ++L.run_counter;
+    run.eval_depth = L.eval_depth;
+    if (run.prev)
+        run.prev->suspended = L.m;
+
+    L.eval_depth++;
+    L.run = &run;
+
+    L.m.pending_reason = PENDING_NONE;
+    L.m.pending_k = S_UNDEF;
+    L.m.pending_val = S_UNDEF;
+    L.m.kont = make_frame(FR_BOTTOM, S_NIL, 1);
+    FRAME_X(L.m.kont, 0) = FIXNUM(run.id);
+    if (mode == M_EVAL) {
+        L.m.expr = a;
+        L.m.env = env;
+    } else {
+        L.m.proc = a;
+        L.m.args = b;
+    }
+    L.m.mode = mode;
+
+    for (;;) {
+        if (setjmp(run.jb) == 0) {
+            machine_loop();
+            break;
+        }
+        if (L.m.pending_reason == PENDING_RAISE) {
+            if (machine_handle_raise())
+                continue;
+            L.run = run.prev;
+            L.eval_depth = run.eval_depth;
+            if (run.prev)
+                longjmp(run.prev->jb, 1);
+            L.m.pending_reason = PENDING_NONE;
+            lisp_raise_outer(L.raised);
+        } else if (L.m.pending_reason == PENDING_CONT) {
+            value k = L.m.pending_k;
+            if (CONT_RUN(k) == run.id) {
+                value v = L.m.pending_val;
+                L.m.pending_reason = PENDING_NONE;
+                L.m.pending_k = S_UNDEF;
+                L.m.pending_val = S_UNDEF;
+                L.m.kont = CONT_CHAIN(k);
+                L.winders = CONT_WINDERS(k);
+                set_return(v);
+                continue;
+            }
+            MachineRun *t = find_run(CONT_RUN(k));
+            if (!t) {
+                L.m.pending_reason = PENDING_NONE;
+                lisp_error("continuation invoked outside its extent");
+            }
+            L.run = t;
+            longjmp(t->jb, 1);
+        }
+    }
+
+    value result = L.m.val;
+    L.run = run.prev;
+    L.eval_depth = run.eval_depth;
+    if (run.prev)
+        L.m = run.prev->suspended;
+    return result;
+}
+
+value lisp_eval(value expr, value env)
+{
+    return machine_run(M_EVAL, expr, S_NIL, env);
+}
+
+value lisp_eval_global(value expr)
+{
+    return lisp_eval(expr, S_NIL);
 }
 
 value lisp_apply(value proc, value args)
 {
-    if (!IS_PTR(proc))
-        lisp_error("attempt to call a non-procedure");
-    switch (VTYPE(proc)) {
-    case T_PRIMITIVE:
-        return call_prim(proc, args);
-    case T_CLOSURE: {
-        value env = bind_closure(proc, args);
-        return eval_sequence(CLO_BODY(proc), env);
-    }
-    case T_CONTINUATION:
-        if (lisp_list_length(args) != 1)
-            lisp_error("continuation: expected 1 argument");
-        return invoke_continuation(proc, CAR(args));
-    default:
-        lisp_error("attempt to call a non-procedure");
-    }
+    return machine_run(M_APPLY, proc, args, S_NIL);
 }
 
 value lisp_apply_argv(value proc, int argc, value *argv)
@@ -755,211 +1697,7 @@ value lisp_apply_argv(value proc, int argc, value *argv)
     return lisp_apply(proc, args);
 }
 
-static value eval_args(value args, value env)
-{
-    value head = S_NIL, tail = S_NIL;
-    while (args != S_NIL) {
-        if (!is_pair(args))
-            lisp_error("bad argument list");
-        value v = lisp_eval(CAR(args), env);
-        value cell = cons(v, S_NIL);
-        if (tail == S_NIL)
-            head = cell;
-        else
-            SET_CDR(tail, cell);
-        tail = cell;
-        args = CDR(args);
-    }
-    return head;
-}
-
-value lisp_eval(value expr, value env)
-{
-    if (L.eval_depth >= L.eval_max_depth)
-        lisp_error("evaluation recursion limit exceeded");
-    L.eval_depth++;
-
-    value result = S_VOID;
-    int expansions = 0;
-    static uint32_t safe_counter;
-
-    for (;;) {
-        if ((++safe_counter & 0x3FFu) == 0) {
-            if (lisp_plat_break_requested())
-                lisp_error("interrupted");
-            lisp_plat_idle();
-        }
-        if (is_pair(expr)) {
-            value expanded = expand_once(expr);
-            if (expanded != expr) {
-                if (++expansions > 1000)
-                    lisp_error("macro expansion limit exceeded");
-                expr = expanded;
-                continue;
-            }
-            expansions = 0;
-
-            value head = CAR(expr);
-            if (IS_PTR(head) && VTYPE(head) == T_SYMBOL) {
-                value kw = lisp_resolve_id(head);
-                if (kw == S_QUOTE) {
-                    result = strip_aliases(CAR(CDR(expr)));
-                    goto done;
-                }
-                if (kw == S_IF) {
-                    value test = lisp_eval(CAR(CDR(expr)), env);
-                    if (TRUTHY(test)) {
-                        expr = CAR(CDR(CDR(expr)));
-                    } else {
-                        value alt = CDR(CDR(CDR(expr)));
-                        expr = alt == S_NIL ? S_VOID : CAR(alt);
-                    }
-                    continue;
-                }
-                if (kw == S_LAMBDA) {
-                    result = make_closure(CAR(CDR(expr)), CDR(CDR(expr)), env);
-                    goto done;
-                }
-                if (kw == S_DEFINE) {
-                    result = eval_define(expr, env);
-                    goto done;
-                }
-                if (kw == S_SET) {
-                    value name = CAR(CDR(expr));
-                    value v = lisp_eval(CAR(CDR(CDR(expr))), env);
-                    lisp_env_set(name, v, env);
-                    result = S_VOID;
-                    goto done;
-                }
-                if (kw == S_BEGIN) {
-                    value body = CDR(expr);
-                    if (body == S_NIL) {
-                        result = S_VOID;
-                        goto done;
-                    }
-                    while (CDR(body) != S_NIL) {
-                        lisp_eval(CAR(body), env);
-                        body = CDR(body);
-                    }
-                    expr = CAR(body);
-                    continue;
-                }
-                if (kw == S_DEFINE_MACRO) {
-                    value target = CAR(CDR(expr));
-                    value clo;
-                    if (is_pair(target))
-                        clo = make_closure(CDR(target), CDR(CDR(expr)), env);
-                    else
-                        clo = lisp_eval(CAR(CDR(expr)), env);
-                    if (!IS_PTR(clo) || VTYPE(clo) != T_CLOSURE)
-                        lisp_error("define-macro: expected a procedure");
-                    value m = lisp_alloc(T_MACRO, 1);
-                    MACRO_CLOSURE(m) = clo;
-                    lisp_env_define(env, is_pair(target) ? CAR(target) : target, m);
-                    result = S_VOID;
-                    goto done;
-                }
-                if (kw == S_DEFINE_SYNTAX) {
-                    value name = CAR(CDR(expr));
-                    value sx = lisp_make_syntax(CAR(CDR(CDR(expr))), env);
-                    lisp_env_define(env, name, sx);
-                    result = S_VOID;
-                    goto done;
-                }
-                if (kw == S_GUARD) {
-                    result = lisp_eval_guard(expr, env);
-                    goto done;
-                }
-                if (kw == S_DELAY) {
-                    result = make_promise(CAR(CDR(expr)), env);
-                    goto done;
-                }
-            }
-
-            /* application */
-            value proc = lisp_eval(head, env);
-            value args = eval_args(CDR(expr), env);
-
-            if (IS_PTR(proc) && VTYPE(proc) == T_CLOSURE) {
-                env = bind_closure(proc, args);
-                value body = CLO_BODY(proc);
-                env = prescan_defines(body, env);
-                if (body == S_NIL) {
-                    result = S_VOID;
-                    goto done;
-                }
-                while (CDR(body) != S_NIL) {
-                    value form = CAR(body);
-                    if (is_define_form(form))
-                        eval_define(form, env);
-                    else
-                        lisp_eval(form, env);
-                    body = CDR(body);
-                }
-                expr = CAR(body);
-                continue;
-            }
-            result = lisp_apply(proc, args);
-            goto done;
-        }
-
-        if (IS_PTR(expr) && VTYPE(expr) == T_SYMBOL)
-            result = lisp_env_lookup(expr, env);
-        else
-            result = expr;
-        goto done;
-    }
-
-done:
-    L.eval_depth--;
-    return result;
-}
-
-value lisp_eval_global(value expr)
-{
-    return lisp_eval(expr, S_NIL);
-}
-
-/* ------------------------------------------------------------------ */
-/* guard                                                              */
-/* ------------------------------------------------------------------ */
-
-value lisp_eval_guard(value expr, value env)
-{
-    value spec = CAR(CDR(expr));
-    value var = CAR(spec);
-    value clauses = CDR(spec);
-    value body = CDR(CDR(expr));
-
-    LispHandler h;
-    LispHandler *volatile prev = L.handlers;
-    int volatile saved_depth = L.eval_depth;
-    value volatile saved_winders = L.winders;
-
-    h.prev = prev;
-    h.winders = saved_winders;
-    h.depth = saved_depth;
-    L.handlers = &h;
-
-    if (setjmp(h.jb) == 0) {
-        value r = eval_sequence(body, env);
-        L.handlers = prev;
-        return r;
-    }
-
-    L.handlers = prev;
-    L.eval_depth = saved_depth;
-    L.winders = saved_winders;
-
-    value raised = L.raised;
-    L.raised = S_UNDEF;
-
-    value frame = lisp_env_new(env, 1);
-    ENV_SYM(frame, 0) = var;
-    ENV_VAL(frame, 0) = raised;
-    return lisp_eval(cons(S_COND, clauses), frame);
-}
-
+/* C-level boundary: run proc, converting an escaping error into a result. */
 int lisp_call_guarded(value proc, value *result)
 {
     LispHandler h;
@@ -986,66 +1724,28 @@ int lisp_call_guarded(value proc, value *result)
     L.raised = S_UNDEF;
     return -1;
 }
-
 /* ------------------------------------------------------------------ */
 /* Control primitives                                                 */
 /* ------------------------------------------------------------------ */
 
+/* The following procedures are executed by the machine loop itself (see
+ * apply_step); the C bodies are only fallbacks and never run in practice. */
 static value prim_apply(value args)
 {
-    value proc = CAR(args);
-    value rest = CDR(args);
-    if (rest == S_NIL)
-        lisp_error("apply: expected at least one argument list");
-
-    value head = S_NIL, tail = S_NIL;
-    value p = rest;
-    while (CDR(p) != S_NIL) {
-        value cell = cons(CAR(p), S_NIL);
-        if (tail == S_NIL) head = cell; else SET_CDR(tail, cell);
-        tail = cell;
-        p = CDR(p);
-    }
-    value last = CAR(p);
-    if (lisp_list_length(last) < 0)
-        lisp_error("apply: last argument must be a proper list");
-    return lisp_apply(proc, append2(head, last));
+    machine_apply_prim(args);
+    return S_UNDEF;
 }
 
 static value prim_call_cc(value args)
 {
-    value proc = CAR(args);
-    uint32_t jmp_words = (uint32_t)((sizeof(jmp_buf) + sizeof(value) - 1) / sizeof(value));
-    value k = lisp_alloc(T_CONTINUATION, 3 + jmp_words);
-    CONT_WINDERS(k) = L.winders;
-    VPAY(k)[1] = (value)L.eval_depth;
-    CONT_VALID(k) = S_TRUE;
-
-    if (setjmp(*CONT_JB(k)) == 0) {
-        value r = lisp_apply(proc, cons(k, S_NIL));
-        /* the continuation is only valid during its dynamic extent */
-        CONT_VALID(k) = S_FALSE;
-        return r;
-    }
-
-    value v = L.cont_value;
-    L.cont_value = S_UNDEF;
-    return v;
+    machine_call_cc(args);
+    return S_UNDEF;
 }
 
 static value prim_dynamic_wind(value args)
 {
-    value before = CAR(args);
-    value thunk = CAR(CDR(args));
-    value after = CAR(CDR(CDR(args)));
-
-    lisp_apply(before, S_NIL);
-    value w = cons(before, after);
-    L.winders = cons(w, L.winders);
-    value r = lisp_apply(thunk, S_NIL);
-    L.winders = CDR(L.winders);
-    lisp_apply(after, S_NIL);
-    return r;
+    machine_dynamic_wind(args);
+    return S_UNDEF;
 }
 
 static value prim_values(value args)
@@ -1065,23 +1765,14 @@ static value prim_values(value args)
 
 static value prim_call_with_values(value args)
 {
-    value producer = CAR(args);
-    value consumer = CAR(CDR(args));
-    value r = lisp_apply(producer, S_NIL);
-    if (IS_PTR(r) && VTYPE(r) == T_VALUES) {
-        int n = (int)VALUES_COUNT(r);
-        value list = S_NIL;
-        for (int i = n - 1; i >= 0; i--)
-            list = cons(VALUES_REF(r, i), list);
-        return lisp_apply(consumer, list);
-    }
-    return lisp_apply(consumer, cons(r, S_NIL));
+    machine_cwv(args);
+    return S_UNDEF;
 }
 
 static value prim_eval(value args)
 {
-    value env = CDR(args) != S_NIL ? CAR(CDR(args)) : S_NIL;
-    return lisp_eval(CAR(args), env);
+    machine_eval(args);
+    return S_UNDEF;
 }
 
 value lisp_load_file(const char *path)
@@ -1108,16 +1799,8 @@ value lisp_load_file(const char *path)
 
 static value prim_load(value args)
 {
-    value pathv = CAR(args);
-    if (!IS_PTR(pathv) || VTYPE(pathv) != T_STRING)
-        lisp_error("load: expected a string path");
-    char path[256];
-    size_t len = STR_LEN(pathv);
-    if (len >= sizeof(path))
-        lisp_error("load: path too long");
-    memcpy(path, STR_BYTES(pathv), len);
-    path[len] = '\0';
-    return lisp_load_file(path);
+    machine_load(args);
+    return S_UNDEF;
 }
 
 value lisp_load_string(const char *src)
@@ -1183,6 +1866,16 @@ static value prim_error_object_location(value args)
     return list3(LOC_FILE(loc), FIXNUM(LOC_LINE(loc)), FIXNUM(LOC_COL(loc)));
 }
 
+/* Extension: (error-object-backtrace e) => procedures, innermost first. */
+static value prim_error_object_backtrace(value args)
+{
+    value v = CAR(args);
+    if (!IS_PTR(v) || VTYPE(v) != T_ERROR)
+        lisp_error("error-object-backtrace: expected an error object");
+    value bt = ERR_BT(v);
+    return bt == S_FALSE ? S_NIL : bt;
+}
+
 static value error_kind_p(value args, const char *kind)
 {
     value v = CAR(args);
@@ -1203,15 +1896,8 @@ static value prim_file_error_p(value args)
 
 static value prim_force(value args)
 {
-    value p = CAR(args);
-    if (!IS_PTR(p) || VTYPE(p) != T_PROMISE)
-        lisp_error("force: expected a promise");
-    if (TRUTHY(PROM_DONE(p)))
-        return PROM_VAL(p);
-    value v = lisp_eval(PROM_EXPR(p), PROM_ENV(p));
-    PROM_VAL(p) = v;
-    PROM_DONE(p) = S_TRUE;
-    return v;
+    machine_force(args);
+    return S_UNDEF;
 }
 
 static value prim_promise_p(value args)
@@ -1231,6 +1917,18 @@ static value prim_make_promise(value args)
     return p;
 }
 
+static value prim_map(value args)
+{
+    machine_map(args, 0);
+    return S_UNDEF;
+}
+
+static value prim_for_each(value args)
+{
+    machine_map(args, 1);
+    return S_UNDEF;
+}
+
 static const LispPrim eval_prims[] LISP_FLASH = {
     { "apply", prim_apply, 2, -1 },
     { "call/cc", prim_call_cc, 1, 1 },
@@ -1238,6 +1936,8 @@ static const LispPrim eval_prims[] LISP_FLASH = {
     { "dynamic-wind", prim_dynamic_wind, 3, 3 },
     { "values", prim_values, 0, -1 },
     { "call-with-values", prim_call_with_values, 2, 2 },
+    { "map", prim_map, 2, -1 },
+    { "for-each", prim_for_each, 2, -1 },
     { "eval", prim_eval, 1, 2 },
     { "load", prim_load, 1, 1 },
     { "error", prim_error, 1, -1 },
@@ -1246,6 +1946,7 @@ static const LispPrim eval_prims[] LISP_FLASH = {
     { "error-object-message", prim_error_object_message, 1, 1 },
     { "error-object-irritants", prim_error_object_irritants, 1, 1 },
     { "error-object-location", prim_error_object_location, 1, 1 },
+    { "error-object-backtrace", prim_error_object_backtrace, 1, 1 },
     { "read-error?", prim_read_error_p, 1, 1 },
     { "file-error?", prim_file_error_p, 1, 1 },
     { "force", prim_force, 1, 1 },

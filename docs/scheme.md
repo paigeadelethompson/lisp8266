@@ -40,10 +40,14 @@ implementation deviates from the standard.
 - **No bignums or rationals.**  Exact integers are 30-bit fixnums or 32-bit
   integer objects; results beyond that become flonums.  `(/ 1 2)` is `0.5`,
   not `1/2`.
-- **`call/cc` is an escape continuation.**  It works for early exit and
-  `dynamic-wind` unwinding, but invoking a continuation after its dynamic
-  extent has ended raises an error.  Full re-entrant continuations require
-  replacing the recursive evaluator with an explicit-stack machine.
+- **Continuations are fully re-entrant and multi-shot** within the Scheme
+  evaluator: `call/cc` captures the whole continuation, which can be entered
+  again any number of times, and `dynamic-wind` before/after thunks run
+  correctly when leaving and re-entering dynamic extents.  The one limit is
+  C-level boundaries: a continuation captured inside a hardware event
+  callback, a `define-macro` transformer, or a task/REPL entry point can only
+  be entered while that callback is still active (entering it later raises a
+  clean error).
 - **`syntax-rules` is hygienic for introduced identifiers.**  Template
   identifiers are renamed per expansion and resolve to their definition-site
   meaning, so they neither capture nor are captured by use-site bindings.
@@ -56,9 +60,10 @@ implementation deviates from the standard.
 - Records are tagged vectors: `record?`-style predicates work through the
   generated predicate, but records are not a disjoint type.
 - No complex numbers, `case-lambda` supports fixed and rest formals only.
-  Errors carry the source location of the top-level form being evaluated
-  (`error-object-location`, an extension returning `(file line column)` or
-  `#f`), but not a full call backtrace yet.
+  Errors carry the source location of the top-level form being evaluated and
+  a backtrace of pending procedure calls (`error-object-location` and
+  `error-object-backtrace`, extensions); tail calls are collapsed in the
+  backtrace, as usual.
 - `eqv?` on procedures is identity; exactness is tracked but not preserved by
   all operations (overflowing exact arithmetic becomes inexact).
 - The reader does not support datum labels (`#1=`) or directive comments

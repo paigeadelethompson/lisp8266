@@ -98,6 +98,7 @@ static void gc_trace(value v)
         gc_mark(field(v, 1));
         gc_mark(field(v, 2));
         gc_mark(field(v, 3));
+        gc_mark(field(v, 4));
         break;
     case T_ENV: {
         uint32_t pw = payload_words(v);
@@ -118,6 +119,7 @@ static void gc_trace(value v)
         gc_mark(field(v, 1));
         gc_mark(field(v, 2));
         gc_mark(field(v, 3));
+        gc_mark(field(v, 4));
         break;
     case T_PROMISE:
         gc_mark(field(v, 0));
@@ -127,6 +129,7 @@ static void gc_trace(value v)
         break;
     case T_CONTINUATION:
         gc_mark(field(v, 0));
+        gc_mark(field(v, 1));
         break;
     case T_MACRO:
         gc_mark(field(v, 0));
@@ -143,6 +146,14 @@ static void gc_trace(value v)
     case T_LOC:
         gc_mark(field(v, 0));
         break;
+    case T_FRAME: {
+        /* Machine frames: every payload word is a value (the tag word is a
+         * fixnum, which gc_mark ignores). */
+        uint32_t pw = payload_words(v);
+        for (uint32_t i = 0; i < pw; i++)
+            gc_mark(VPAY(v)[i]);
+        break;
+    }
     case T_VALUES: {
         uint32_t pw = payload_words(v);
         uint32_t max = pw > 0 ? pw - 1 : 0;

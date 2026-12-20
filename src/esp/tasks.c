@@ -30,12 +30,13 @@ typedef struct {
     int eval_max_depth;
     LispHandler *handlers;
     value winders;
-    value cont_value;
     value raised;
     value cur_in;
     value cur_out;
     value cur_err;
     void *stack_top;
+    Machine m;      /* abstract machine registers */
+    void *run;      /* innermost machine run on this task's C stack */
 } TaskState;
 
 typedef struct {
@@ -60,8 +61,9 @@ static void task_save(SchemeTask *t)
     t->state.eval_max_depth = L.eval_max_depth;
     t->state.handlers = L.handlers;
     t->state.winders = L.winders;
-    t->state.cont_value = L.cont_value;
     t->state.raised = L.raised;
+    t->state.m = L.m;
+    t->state.run = L.run;
     t->state.cur_in = L.cur_in;
     t->state.cur_out = L.cur_out;
     t->state.cur_err = L.cur_err;
@@ -74,8 +76,9 @@ static void task_load(SchemeTask *t)
     L.eval_max_depth = t->state.eval_max_depth;
     L.handlers = t->state.handlers;
     L.winders = t->state.winders;
-    L.cont_value = t->state.cont_value;
     L.raised = t->state.raised;
+    L.m = t->state.m;
+    L.run = t->state.run;
     L.cur_in = t->state.cur_in;
     L.cur_out = t->state.cur_out;
     L.cur_err = t->state.cur_err;
@@ -132,7 +135,7 @@ void esp_tasks_init(void)
     tasks[0].state.cur_err = L.cur_err;
     tasks[0].state.winders = L.winders;
     tasks[0].state.raised = S_UNDEF;
-    tasks[0].state.cont_value = S_UNDEF;
+    tasks[0].state.m.pending_reason = 0;
     current_task = 0;
     tasks_ready = 1;
 
@@ -209,8 +212,9 @@ static void task_entry(void *pv)
     t->state.eval_depth = 0;
     t->state.handlers = NULL;
     t->state.winders = S_NIL;
-    t->state.cont_value = S_UNDEF;
     t->state.raised = S_UNDEF;
+    memset(&t->state.m, 0, sizeof(t->state.m));
+    t->state.run = NULL;
     t->state.cur_in = S_NIL;
     t->state.cur_out = S_NIL;
     t->state.cur_err = S_NIL;
@@ -241,9 +245,10 @@ static value prim_spawn(value args)
     SchemeTask *t = &tasks[id];
     memset(&t->state, 0, sizeof(t->state));
     t->state.winders = S_NIL;
-    t->state.cont_value = S_UNDEF;
     t->state.raised = S_UNDEF;
     t->state.eval_max_depth = TASK_MAX_DEPTH;
+    t->state.m.pending_reason = 0;
+    t->state.run = NULL;
     t->state.cur_in = L.cur_in;
     t->state.cur_out = L.cur_out;
     t->state.cur_err = L.cur_err;

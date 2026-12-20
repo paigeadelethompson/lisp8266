@@ -44,8 +44,9 @@ after hardware changes.
 - `src/lisp/gc.c` - mark-sweep GC with conservative stack scanning and a
   side mark bitmap.
 - `src/lisp/reader.c`, `printer.c` - textual I/O.
-- `src/lisp/eval.c` - evaluator, special forms, macro expansion, errors,
-  continuations.
+- `src/lisp/eval.c` - the evaluator: an explicit-stack (CEK-style) machine
+  with heap-allocated continuation frames, special forms, macro expansion,
+  errors and continuations.
 - `src/lisp/syntax.c` - `syntax-rules` pattern matching and template expansion.
 - `src/lisp/prim.c` - core primitives and standard procedures.
 - `src/lisp/port.c` - ports and file/console I/O through the platform layer.
@@ -82,6 +83,11 @@ after hardware changes.
 6. Keep the build warning-clean at `-Wall`.
 7. Large const tables that are always present should use `LISP_FLASH` so they
    live in flash instead of DRAM.
+8. **Machine frames are immutable once built.** Captured continuations are
+   multi-shot and share frames, so a frame may never be mutated after it is
+   linked into a chain. The machine registers live in `L.m` and are saved and
+   restored by the task switch; while the machine allocates, the chain that
+   must survive must be reachable from `L.m.kont` (or a C local).
 
 ## Conventions
 

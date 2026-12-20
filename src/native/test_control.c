@@ -41,15 +41,46 @@ void test_control(void)
     test_check_expr("(begin (define (count n) (if (= n 0) 'done (count (- n 1)))) (count 100000))", "done");
     test_check_expr("(begin (define (fact n) (if (= n 0) 1 (* n (fact (- n 1))))) (fact 10))", "3628800");
 
-    /* continuations */
+    /* continuations: full re-entry, multi-shot */
     test_check_expr("(+ 1 (call/cc (lambda (k) (k 10) 20)))", "11");
     test_check_expr("(call/cc (lambda (k) 42))", "42");
     test_check_expr("(call-with-current-continuation (lambda (k) (+ 1 (k 5))))", "5");
-    test_check_expr("(begin (define k #f) (+ 1 (call/cc (lambda (c) (set! k c) 1))) (guard (e (#t 'invalid)) (k 10)))", "invalid");
+    test_check_expr("(begin (define k #f) (define n 0)"
+                    " (+ 1 (call/cc (lambda (c) (set! k c) 1)))"
+                    " (set! n (+ n 1))"
+                    " (if (< n 3) (k 10) n))", "3");
+    test_check_expr("(begin (define k #f) (define r '())"
+                    " (define x (call/cc (lambda (c) (set! k c) 0)))"
+                    " (set! r (cons x r))"
+                    " (if (< x 2) (k (+ x 1)) (reverse r)))", "(0 1 2)");
+    /* a continuation whose owning run has ended is a clean error */
+    test_check_expr("(begin (define km #f)"
+                    " (define-macro (m) (call/cc (lambda (c) (set! km c) 1)))"
+                    " (m)"
+                    " (guard (e (#t 'dead)) (km 2)))", "dead");
+    /* a continuation captured in the outer run can be re-entered from a
+     * nested run (here: a macro transformer) */
+    test_check_expr("(begin (define kk #f) (define n 0)"
+                    " (+ 1 (call/cc (lambda (c) (set! kk c) 1)))"
+                    " (set! n (+ n 1))"
+                    " (define-macro (jump) (if (< n 2) (kk 10) 0))"
+                    " (jump)"
+                    " n)", "2");
 
     /* dynamic-wind */
     test_check_expr("(begin (define log '()) (define (add x) (set! log (cons x log))) (dynamic-wind (lambda () (add 'in)) (lambda () (add 'body)) (lambda () (add 'out))) (reverse log))", "(in body out)");
     test_check_expr("(begin (define log '()) (define (add x) (set! log (cons x log))) (call/cc (lambda (k) (dynamic-wind (lambda () (add 'in)) (lambda () (k 'gone)) (lambda () (add 'out))))) (reverse log))", "(in out)");
+    test_check_expr("(begin (define log '()) (define (add x) (set! log (cons x log)))"
+                    " (guard (e (#t 'caught))"
+                    "   (dynamic-wind (lambda () (add 'in))"
+                    "                 (lambda () (error \"boom\"))"
+                    "                 (lambda () (add 'out))))"
+                    " (reverse log))", "(in out)");
+    test_check_expr("(begin (define k #f) (define log '()) (define (add x) (set! log (cons x log))) (define n 0)"
+                    " (dynamic-wind (lambda () (add 'in))"
+                    "               (lambda () (call/cc (lambda (c) (set! k c))) (set! n (+ n 1)))"
+                    "               (lambda () (add 'out)))"
+                    " (if (< n 2) (k #f) (reverse log)))", "(in out in out)");
 
     /* errors */
     test_check_expr("(guard (e (#t 'caught)) (error \"boom\"))", "caught");
@@ -60,8 +91,9 @@ void test_control(void)
     test_check_expr("(guard (e ((error-object? e) 'caught)) (car 5))", "caught");
     test_check_expr("(with-exception-handler (lambda (e) 'handled) (lambda () (raise 'x)))", "handled");
 
-    /* recursion limit is recoverable */
-    test_check_expr("(guard (e (#t 'deep)) (let loop ((n 0)) (if (< n 1000) (+ 1 (loop (+ n 1))) 0)))", "deep");
+    /* deep recursion is heap-based now; exhaustion is recoverable */
+    test_check_expr("(guard (e (#t 'deep)) (let loop ((n 0)) (if (< n 300) (+ 1 (loop (+ n 1))) 0)))", "300");
+    test_check_expr("(guard (e (#t 'oom)) (let loop ((n 0)) (+ 1 (loop (+ n 1)))))", "oom");
     test_check_expr("(begin (guard (e (#t 'deep)) (let loop ((n 0)) (if (< n 1000) (+ 1 (loop (+ n 1))) 0))) (+ 1 2))", "3");
 
     /* multiple values */
@@ -191,4 +223,14 @@ void test_control(void)
         actual[n] = '\0';
         test_check("multi-line error location", strcmp(actual, "(#f 2 1)") == 0);
     }
+
+    /* backtraces: pending procedure calls, innermost first, tail calls collapsed */
+    test_check_expr("(begin (define (bt-inner x) (car x))"
+                    " (define (bt-outer x) (list (bt-inner x)))"
+                    " (guard (e (#t (length (error-object-backtrace e)))) (bt-outer '())))", "2");
+    test_check_expr("(begin (define (bt-inner2 x) (car x))"
+                    " (define (bt-outer2 x) (bt-inner2 x))"
+                    " (guard (e (#t (length (error-object-backtrace e)))) (bt-outer2 '())))", "1");
+    test_check_expr("(guard (e (#t (error-object-backtrace e))) (car '()))", "()");
+    test_check_expr("(guard (e (#t (error-object-backtrace e))) (error \"x\"))", "()");
 }

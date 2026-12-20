@@ -12,8 +12,20 @@
 
 #include "lisp/lisp.h"
 
+/* Host-only heap probe for tests and debugging. */
+static value prim_free_space(value args)
+{
+    (void)args;
+    return FIXNUM((intptr_t)L.free_words);
+}
+
+static const LispPrim plat_prims[] = {
+    { "free-space", prim_free_space, 0, 0 },
+};
+
 void lisp_plat_init(void)
 {
+    lisp_define_prims(plat_prims, sizeof(plat_prims) / sizeof(plat_prims[0]));
 }
 
 void lisp_plat_fatal(void)

@@ -8,6 +8,9 @@
 
 #include "lisp/lisp.h"
 #include "esp_runtime.h"
+#include "lisp/features.h"
+
+#if LISP_FEATURE_GPIO
 
 static value gpio_procs[16];
 static int gpio_irq_installed;
@@ -196,3 +199,5 @@ void hw_gpio_init(void)
     esp_event_register(EV_GPIO, hw_gpio_dispatch);
     lisp_define_prims(gpio_prims, sizeof(gpio_prims) / sizeof(gpio_prims[0]));
 }
+
+#endif /* LISP_FEATURE_GPIO */

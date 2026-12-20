@@ -9,6 +9,9 @@
 
 #include "lisp/lisp.h"
 #include "esp_runtime.h"
+#include "lisp/features.h"
+
+#if LISP_FEATURE_WIFI
 
 static int wifi_ready;
 static value wifi_event_proc = S_FALSE;
@@ -309,3 +312,5 @@ void hw_wifi_init(void)
     esp_event_register(EV_WIFI, hw_wifi_dispatch);
     lisp_define_prims(wifi_prims, sizeof(wifi_prims) / sizeof(wifi_prims[0]));
 }
+
+#endif /* LISP_FEATURE_WIFI */

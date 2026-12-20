@@ -6,6 +6,9 @@
 
 #include "lisp/lisp.h"
 #include "esp_runtime.h"
+#include "lisp/features.h"
+
+#if LISP_FEATURE_PWM
 
 static int pwm_inited;
 static uint32_t pwm_info[8][3];
@@ -121,3 +124,5 @@ void hw_pwm_init(void)
 {
     lisp_define_prims(pwm_prims, sizeof(pwm_prims) / sizeof(pwm_prims[0]));
 }
+
+#endif /* LISP_FEATURE_PWM */

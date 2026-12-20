@@ -9,6 +9,7 @@
 #include "freertos/task.h"
 
 #include "lisp/lisp.h"
+#include "lisp/features.h"
 #include "esp/esp_runtime.h"
 
 #define LISP_TASK_STACK_WORDS 1536
@@ -113,14 +114,26 @@ static void lisp_task(void *pv)
     esp_tasks_init();
 
     esp_events_init();
+#if LISP_FEATURE_FS
     esp_fs_init();
+#endif
     hw_system_init();
+#if LISP_FEATURE_GPIO
     hw_gpio_init();
+#endif
+#if LISP_FEATURE_ADC
     hw_adc_init();
+#endif
+#if LISP_FEATURE_PWM
     hw_pwm_init();
+#endif
     hw_timer_init();
+#if LISP_FEATURE_WIFI
     hw_wifi_init();
+#endif
+#if LISP_FEATURE_NET
     hw_net_init();
+#endif
     hw_tasks_init();
 
     boot_library();

@@ -5,6 +5,9 @@
 
 #include "lisp/lisp.h"
 #include "esp_runtime.h"
+#include "lisp/features.h"
+
+#if LISP_FEATURE_ADC
 
 static value prim_adc_read(value args)
 {
@@ -29,3 +32,5 @@ void hw_adc_init(void)
 {
     lisp_define_prims(adc_prims, sizeof(adc_prims) / sizeof(adc_prims[0]));
 }
+
+#endif /* LISP_FEATURE_ADC */

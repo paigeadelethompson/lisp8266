@@ -61,6 +61,22 @@ after hardware changes.
 - `src/native/` - host platform layer and test runner.
 - `docs/` - Scheme dialect and hardware reference.
 
+## Feature switches
+
+Optional subsystems are gated in `src/lisp/features.h` with
+`#if LISP_FEATURE_X` around both their definitions and their registration.
+Everything is off by default; `platformio.ini` enables what an image wants.
+
+- Hardware modules: `WIFI`, `NET`, `GPIO`, `ADC`, `PWM`, `FS`.
+- Math: `TRANSCENDENTAL` (exp/log/trig/expt/sqrt), `EXACT_DIVISION`
+  (quotient/remainder/modulo, floor/ and truncate/ families, gcd, lcm),
+  `RATIONALIZE` (numerator, denominator, rationalize), `COMPLEX`
+  (complex accessors for reals; error-raising stubs when off).
+
+Timers, concurrency, the console/REPL and the core language are never gated.
+`(features)` reports the enabled set so Scheme code can `cond-expand` on it,
+and a disabled feature must never pull code or data into the image.
+
 ## Invariants
 
 1. **Only the task holding the interpreter lock (GIL) touches the Scheme

@@ -119,7 +119,10 @@ void test_core(void)
     test_check_expr("(string-foldcase \"AbC\")", "\"abc\"");
     test_check_expr("(square 5)", "25");
     test_check_expr("(square 1.5)", "2.25");
-    test_check_expr("(features)", "(lisp8266 r7rs ieee-float)");
+    test_check_expr("(and (memq 'lisp8266 (features)) (memq 'r7rs (features)) 'yes)", "yes");
+    test_check_expr("(pair? (memq 'complex (features)))", "#t");
+    test_check_expr("(cond-expand (wifi 'wifi) (else 'no-wifi))", "no-wifi");
+    test_check_expr("(cond-expand (exact-division 'ed) (else 'no-ed))", "ed");
     test_check_expr("(interaction-environment)", "()");
     test_check_expr("(environment '(scheme base))", "()");
 }

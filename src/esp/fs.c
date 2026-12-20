@@ -14,6 +14,9 @@
 
 #include "lisp/lisp.h"
 #include "esp_runtime.h"
+#include "lisp/features.h"
+
+#if LISP_FEATURE_FS
 
 static spiffs fs;
 static spiffs_config fs_cfg;
@@ -254,3 +257,66 @@ void esp_boot_fs(void)
     esp_console_printf("loading init.scm...\n");
     lisp_load_file("init.scm");
 }
+
+#else /* !LISP_FEATURE_FS: no filesystem, the platform API still exists */
+
+int esp_fs_init(void)
+{
+    return -1;
+}
+
+int lisp_plat_open(const char *path, int for_write, int append)
+{
+    (void)path; (void)for_write; (void)append;
+    return -1;
+}
+
+int lisp_plat_read(int fd, void *buf, int len)
+{
+    (void)fd; (void)buf; (void)len;
+    return -1;
+}
+
+int lisp_plat_write(int fd, const void *buf, int len)
+{
+    (void)fd; (void)buf; (void)len;
+    return -1;
+}
+
+int lisp_plat_close(int fd)
+{
+    (void)fd;
+    return -1;
+}
+
+int lisp_plat_unlink(const char *path)
+{
+    (void)path;
+    return -1;
+}
+
+int lisp_plat_rename(const char *from, const char *to)
+{
+    (void)from; (void)to;
+    return -1;
+}
+
+long lisp_plat_size(int fd)
+{
+    (void)fd;
+    return -1;
+}
+
+int lisp_plat_list(const char *dir,
+                   void (*cb)(const char *name, uint32_t size, void *ud),
+                   void *ud)
+{
+    (void)dir; (void)cb; (void)ud;
+    return -1;
+}
+
+void esp_boot_fs(void)
+{
+}
+
+#endif /* LISP_FEATURE_FS */

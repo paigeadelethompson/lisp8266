@@ -9,6 +9,9 @@
 
 #include "lisp/lisp.h"
 #include "esp_runtime.h"
+#include "lisp/features.h"
+
+#if LISP_FEATURE_NET
 
 static int sock_arg(value v, const char *who)
 {
@@ -256,3 +259,5 @@ void hw_net_init(void)
 {
     lisp_define_prims(net_prims, sizeof(net_prims) / sizeof(net_prims[0]));
 }
+
+#endif /* LISP_FEATURE_NET */

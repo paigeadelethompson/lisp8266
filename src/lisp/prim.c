@@ -8,6 +8,7 @@
 #include <stdlib.h>
 
 #include "lisp/lisp.h"
+#include "lisp/features.h"
 
 #define ARG(i) lisp_arg(args, i)
 
@@ -630,6 +631,7 @@ static value prim_div(value args)
     return make_flonum(acc);
 }
 
+#if LISP_FEATURE_EXACT_DIVISION
 static value prim_quotient(value args)
 {
     int32_t a = need_i32(ARG(0), "quotient");
@@ -665,6 +667,8 @@ static value prim_modulo(value args)
         r += b;
     return make_integer(r);
 }
+
+#endif
 
 static int cmp_numbers(value a, value b)
 {
@@ -833,6 +837,7 @@ static value prim_round(value args)
     return make_flonum(r);
 }
 
+#if LISP_FEATURE_TRANSCENDENTAL
 static value prim_sqrt(value args)
 {
     value v = need_number(ARG(0), "sqrt");
@@ -867,6 +872,8 @@ static value prim_expt(value args)
     }
     return make_flonum(pow(num_to_double(a), num_to_double(b)));
 }
+
+#endif
 
 static value prim_bitwise(value args, int mode)
 {
@@ -1619,6 +1626,7 @@ static value prim_string_foldcase(value args)
     return out;
 }
 
+#if LISP_FEATURE_EXACT_DIVISION
 static value prim_floor_quotient(value args)
 {
     int32_t a = need_i32(ARG(0), "floor-quotient");
@@ -1675,6 +1683,8 @@ static value prim_truncate_div(value args)
     return values2(make_integer(a / b), make_integer(a % b));
 }
 
+#endif
+
 static value prim_exact_integer_sqrt(value args)
 {
     int64_t n = need_exact(ARG(0), "exact-integer-sqrt");
@@ -1686,6 +1696,7 @@ static value prim_exact_integer_sqrt(value args)
     return values2(make_integer(s), make_integer(n - s * s));
 }
 
+#if LISP_FEATURE_TRANSCENDENTAL
 static value prim_exp(value args)
 {
     return make_flonum(exp(num_to_double(need_number(ARG(0), "exp"))));
@@ -1732,6 +1743,8 @@ static value prim_atan(value args)
     return make_flonum(atan(y));
 }
 
+#endif
+
 static value prim_nan_p(value args)
 {
     value v = need_number(ARG(0), "nan?");
@@ -1756,6 +1769,7 @@ static value prim_features(value args)
 {
     (void)args;
     value l = S_NIL;
+#define FEATURE(name_) l = cons(lisp_intern(name_), l)
     l = cons(lisp_intern("ieee-float"), l);
     l = cons(lisp_intern("r7rs"), l);
     l = cons(lisp_intern("lisp8266"), l);
@@ -1763,6 +1777,37 @@ static value prim_features(value args)
     l = cons(lisp_intern("esp8266"), l);
     l = cons(lisp_intern("freertos"), l);
 #endif
+#if LISP_FEATURE_WIFI
+    FEATURE("wifi");
+#endif
+#if LISP_FEATURE_NET
+    FEATURE("net");
+#endif
+#if LISP_FEATURE_GPIO
+    FEATURE("gpio");
+#endif
+#if LISP_FEATURE_ADC
+    FEATURE("adc");
+#endif
+#if LISP_FEATURE_PWM
+    FEATURE("pwm");
+#endif
+#if LISP_FEATURE_FS
+    FEATURE("fs");
+#endif
+#if LISP_FEATURE_TRANSCENDENTAL
+    FEATURE("transcendental");
+#endif
+#if LISP_FEATURE_EXACT_DIVISION
+    FEATURE("exact-division");
+#endif
+#if LISP_FEATURE_RATIONALIZE
+    FEATURE("rationalize");
+#endif
+#if LISP_FEATURE_COMPLEX
+    FEATURE("complex");
+#endif
+#undef FEATURE
     return l;
 }
 
@@ -1837,9 +1882,11 @@ static const LispPrim core_prims[] LISP_FLASH = {
     { "-", prim_sub, 1, -1 },
     { "*", prim_mul, 0, -1 },
     { "/", prim_div, 1, -1 },
+#if LISP_FEATURE_EXACT_DIVISION
     { "quotient", prim_quotient, 2, 2 },
     { "remainder", prim_remainder, 2, 2 },
     { "modulo", prim_modulo, 2, 2 },
+#endif
     { "=", prim_num_eq, 1, -1 },
     { "<", prim_lt, 1, -1 },
     { ">", prim_gt, 1, -1 },
@@ -1861,8 +1908,10 @@ static const LispPrim core_prims[] LISP_FLASH = {
     { "ceiling", prim_ceiling, 1, 1 },
     { "truncate", prim_truncate, 1, 1 },
     { "round", prim_round, 1, 1 },
+#if LISP_FEATURE_TRANSCENDENTAL
     { "sqrt", prim_sqrt, 1, 1 },
     { "expt", prim_expt, 2, 2 },
+#endif
     { "bitwise-and", prim_bitand, 1, -1 },
     { "bitwise-ior", prim_bitor, 1, -1 },
     { "bitwise-xor", prim_bitxor, 1, -1 },
@@ -1943,13 +1992,16 @@ static const LispPrim core_prims[] LISP_FLASH = {
     { "digit-value", prim_digit_value, 1, 1 },
     { "char-foldcase", prim_char_foldcase, 1, 1 },
     { "string-foldcase", prim_string_foldcase, 1, 1 },
+#if LISP_FEATURE_EXACT_DIVISION
     { "floor-quotient", prim_floor_quotient, 2, 2 },
     { "floor-remainder", prim_floor_remainder, 2, 2 },
     { "floor/", prim_floor_div, 2, 2 },
     { "truncate-quotient", prim_quotient, 2, 2 },
     { "truncate-remainder", prim_remainder, 2, 2 },
     { "truncate/", prim_truncate_div, 2, 2 },
+#endif
     { "exact-integer-sqrt", prim_exact_integer_sqrt, 1, 1 },
+#if LISP_FEATURE_TRANSCENDENTAL
     { "exp", prim_exp, 1, 1 },
     { "log", prim_log, 1, 2 },
     { "sin", prim_sin, 1, 1 },
@@ -1958,6 +2010,7 @@ static const LispPrim core_prims[] LISP_FLASH = {
     { "asin", prim_asin, 1, 1 },
     { "acos", prim_acos, 1, 1 },
     { "atan", prim_atan, 1, 2 },
+#endif
     { "nan?", prim_nan_p, 1, 1 },
     { "infinite?", prim_infinite_p, 1, 1 },
     { "finite?", prim_finite_p, 1, 1 },
@@ -1968,7 +2021,10 @@ static const LispPrim core_prims[] LISP_FLASH = {
     { "emergency-exit", prim_exit, 0, 1 },
 };
 
+void lisp_num_init(void);
+
 void lisp_core_init(void)
 {
     lisp_define_prims(core_prims, sizeof(core_prims) / sizeof(core_prims[0]));
+    lisp_num_init();
 }

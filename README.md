@@ -114,6 +114,16 @@ ports, and exact/inexact numbers. See
 [docs/scheme.md](docs/scheme.md) for the supported subset and the known
 deviations (no bignums/rationals, byte strings).
 
+### Feature switches
+
+Optional subsystems are enabled per image in `platformio.ini` with
+`-D LISP_FEATURE_...` (defaults live in `src/lisp/features.h`): the hardware
+modules `WIFI`, `NET`, `GPIO`, `ADC`, `PWM`, `FS`, and the math features
+`TRANSCENDENTAL`, `EXACT_DIVISION`, `RATIONALIZE`, `COMPLEX`. Disabled code is
+left out of the build, not deleted, and `(features)` reports what is enabled so
+Scheme code can `cond-expand` on it. Timers, concurrency and the core language
+are always present.
+
 ## Hardware API
 
 Hardware access is exposed as ordinary Scheme procedures, so everything

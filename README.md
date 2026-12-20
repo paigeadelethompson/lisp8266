@@ -188,8 +188,10 @@ pio run -e lolinv3
 ## Status
 
 Verified on hardware: REPL over UART with interrupt-driven RX and Ctrl-C
-break, SPIFFS file I/O, the Scheme core (interpreter, GC, macros, `syntax-rules`,
-error handling, concurrency via `spawn`), timers, and the host test suite.
+break, SPIFFS file I/O, the Scheme core (interpreter, GC, hygienic
+`syntax-rules`, error handling with source locations and backtraces, full
+re-entrant `call/cc` and `dynamic-wind`, recoverable heap exhaustion,
+concurrency via `spawn`), timers, and the host test suite.
 
 Implemented but not yet validated on hardware: GPIO/interrupts, ADC, PWM,
 Wi-Fi station/AP/scan, TCP/UDP sockets, DNS, watchdog primitives, light

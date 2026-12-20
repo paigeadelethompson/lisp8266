@@ -97,6 +97,19 @@ static uint32_t alloc_block(uint32_t *needp)
     return NO_BLOCK;
 }
 
+/* Carve a fresh emergency block when memory is plentiful. */
+static void replenish_reserve(void)
+{
+    if (L.reserve != 0 || L.free_words <= LISP_EMERGENCY_WORDS + 32)
+        return;
+    uint32_t need = LISP_EMERGENCY_WORDS;
+    uint32_t off = alloc_block(&need);
+    if (off == NO_BLOCK)
+        return;
+    L.heap[off] = (value)MK_HDR(T_RESERVE, need);
+    L.reserve = (value)(uintptr_t)(L.heap + off + 1);
+}
+
 value lisp_alloc(uint32_t type, uint32_t fields)
 {
     uint32_t need = fields + 1;
@@ -106,6 +119,28 @@ value lisp_alloc(uint32_t type, uint32_t fields)
         lisp_gc();
         off = alloc_block(&need);
         if (off == NO_BLOCK) {
+            /* Error handling gets one guaranteed contiguous block. */
+            if (L.in_error) {
+                replenish_reserve();
+                if (L.reserve != 0) {
+                    value *p = (value *)(uintptr_t)L.reserve - 1;
+                    uint32_t words = HDR_SIZE(p[0]);
+                    if (words >= need) {
+                        uint32_t roff = (uint32_t)(p - L.heap);
+                        if (words - need >= 2) {
+                            free_list_push(roff + need, words - need);
+                            L.free_words += words - need;
+                        } else {
+                            need = words;
+                        }
+                        p[0] = (value)MK_HDR(type, need);
+                        for (uint32_t i = 1; i < need; i++)
+                            p[i] = 0;
+                        L.reserve = 0;
+                        return (value)(uintptr_t)(p + 1);
+                    }
+                }
+            }
             if (L.oom_error != 0)
                 lisp_raise(L.oom_error);
             abort();
@@ -399,6 +434,10 @@ void lisp_init(void *heap_mem, size_t heap_bytes)
 
     free_list_push(0, L.heap_words);
     L.free_words = L.heap_words;
+
+    /* Emergency block: kept out of the free lists so raising and unwinding
+     * an error always has memory. */
+    L.reserve = lisp_alloc(T_RESERVE, LISP_EMERGENCY_WORDS - 1);
 
     lisp_gc_add_root(lisp_syms, sizeof(lisp_syms));
 

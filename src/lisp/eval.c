@@ -117,11 +117,12 @@ void lisp_print_error(value err, value port)
     }
     value bt = ERR_BT(err);
     int n = 0;
-    for (value p = bt; p != S_NIL && n < 10; p = CDR(p), n++) {
-        port_write_bytes(port, "  in ", 5);
-        print_procedure(CAR(p), port);
-        port_write_char(port, '\n');
-    }
+    if (bt != S_FALSE)
+        for (value p = bt; p != S_NIL && n < 10; p = CDR(p), n++) {
+            port_write_bytes(port, "  in ", 5);
+            print_procedure(CAR(p), port);
+            port_write_char(port, '\n');
+        }
 }
 /* ------------------------------------------------------------------ */
 /* Environments                                                       */
@@ -960,12 +961,31 @@ static void eval_step(void)
         }
         if (kw == S_GUARD) {
             value spec = CAR(CDR(expr));
+            value var = CAR(spec);
+            value clauses = CDR(spec);
             value body = CDR(CDR(expr));
-            value k = make_frame(FR_GUARD, L.m.kont, 4);
-            FRAME_X(k, 0) = CDR(spec);
-            FRAME_X(k, 1) = CAR(spec);
-            FRAME_X(k, 2) = env;
-            FRAME_X(k, 3) = L.winders;
+
+            /* Prepare everything the handler needs now, so raising an error
+             * needs no allocation: the variable frame and the clause code
+             * (expanded eagerly, as a macro would). */
+            value clause_env = lisp_env_new(env, 1);
+            ENV_SYM(clause_env, 0) = var;
+            ENV_VAL(clause_env, 0) = S_UNDEF;
+            value clause_expr = cons(S_COND, clauses);
+            int guard_expansions = 0;
+            for (;;) {
+                value e = expand_once(clause_expr);
+                if (e == clause_expr)
+                    break;
+                if (++guard_expansions > 1000)
+                    lisp_error("macro expansion limit exceeded");
+                clause_expr = e;
+            }
+
+            value k = make_frame(FR_GUARD, L.m.kont, 3);
+            FRAME_X(k, 0) = clause_expr;
+            FRAME_X(k, 1) = clause_env;
+            FRAME_X(k, 2) = L.winders;
             L.m.kont = k;
             start_body(body, prescan_defines(body, env));
             return;
@@ -1496,16 +1516,14 @@ static void rewind_step(value f)
     int action = (int)FIXNUM_VAL(FRAME_X(f, 4));
 
     if (action == ACT_RAISE) {
+        L.in_error = 0;
         value g = target;
-        value clauses = FRAME_X(g, 0);
-        value var = FRAME_X(g, 1);
-        value genv = FRAME_X(g, 2);
-        L.winders = FRAME_X(g, 3);
+        value clause_expr = FRAME_X(g, 0);
+        value clause_env = FRAME_X(g, 1);
+        L.winders = FRAME_X(g, 2);
         L.m.kont = FRAME_NEXT(g);
-        value frame_env = lisp_env_new(genv, 1);
-        ENV_SYM(frame_env, 0) = var;
-        ENV_VAL(frame_env, 0) = val;
-        set_eval(cons(S_COND, clauses), frame_env);
+        ENV_VAL(clause_env, 0) = FRAME_X(f, 3);
+        set_eval(clause_expr, clause_env);
         return;
     }
 
@@ -1584,11 +1602,25 @@ static int machine_handle_raise(void)
     if (g == S_NIL)
         return 0;
 
+    value clause_expr = FRAME_X(g, 0);
+    value clause_env = FRAME_X(g, 1);
+    value guard_winders = FRAME_X(g, 2);
+
     L.raised = S_UNDEF;
-    /* Drop the abandoned chain before allocating the unwind frame: under
-     * heap exhaustion the frames above the guard are garbage now. */
+    /* Drop the abandoned chain: under heap exhaustion the frames above the
+     * guard are garbage now. */
     L.m.kont = FRAME_NEXT(g);
-    start_rewind(g, FRAME_X(g, 3), v, ACT_RAISE, S_FALSE);
+
+    if (L.winders == guard_winders) {
+        /* Nothing to rewind: deliver the handler without allocating. */
+        L.in_error = 0;
+        ENV_VAL(clause_env, 0) = v;
+        set_eval(clause_expr, clause_env);
+        return 1;
+    }
+
+    L.in_error = 1;
+    start_rewind(g, guard_winders, v, ACT_RAISE, S_FALSE);
     return 1;
 }
 
@@ -1619,6 +1651,18 @@ static value machine_run(int mode, value a, value b, value env)
     L.m.pending_reason = PENDING_NONE;
     L.m.pending_k = S_UNDEF;
     L.m.pending_val = S_UNDEF;
+    /* Do not leave uninitialised words around: the collector scans this
+     * frame conservatively and could retain garbage. */
+    run.suspended.expr = S_FALSE;
+    run.suspended.env = S_NIL;
+    run.suspended.val = S_UNDEF;
+    run.suspended.proc = S_FALSE;
+    run.suspended.args = S_NIL;
+    run.suspended.kont = S_NIL;
+    run.suspended.mode = M_DONE;
+    run.suspended.pending_reason = PENDING_NONE;
+    run.suspended.pending_k = S_UNDEF;
+    run.suspended.pending_val = S_UNDEF;
     L.m.kont = make_frame(FR_BOTTOM, S_NIL, 1);
     FRAME_X(L.m.kont, 0) = FIXNUM(run.id);
     if (mode == M_EVAL) {
@@ -1638,6 +1682,7 @@ static value machine_run(int mode, value a, value b, value env)
         if (L.m.pending_reason == PENDING_RAISE) {
             if (machine_handle_raise())
                 continue;
+            L.in_error = 0;
             L.run = run.prev;
             L.eval_depth = run.eval_depth;
             if (run.prev)

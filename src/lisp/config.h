@@ -24,6 +24,10 @@
 /* Registered conservative root regions (hardware callbacks, event queues...). */
 #define LISP_MAX_ROOT_REGIONS 24
 
+/* Words kept aside so raising and unwinding an error never runs out of
+ * memory, even when the collector cannot reclaim the abandoned computation. */
+#define LISP_EMERGENCY_WORDS 64
+
 /* Fixed value root slots. */
 #define LISP_ROOT_VALUES 48
 

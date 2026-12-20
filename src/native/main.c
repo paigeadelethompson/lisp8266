@@ -46,6 +46,8 @@ static void run_files(int argc, char **argv)
     char anchor;
     lisp_set_stack_top(&anchor);
     size_t heap_bytes = 512 * 1024;
+    /* Test hooks: LISP_HEAP overrides the heap size (to mimic the device),
+     * LISP_NO_INIT skips data/init.scm (the device REPL boots without it). */
     const char *henv = getenv("LISP_HEAP");
     if (henv) heap_bytes = (size_t)strtoul(henv, NULL, 0);
     void *heap = malloc(heap_bytes);
@@ -54,7 +56,8 @@ static void run_files(int argc, char **argv)
     lisp_eval_init();
     lisp_port_init();
     lisp_load_string(lisp_boot_scm);
-    lisp_load_file("data/init.scm");
+    if (!getenv("LISP_NO_INIT"))
+        lisp_load_file("data/init.scm");
 
     for (int i = 1; i < argc; i++) {
         value r = lisp_load_file(argv[i]);

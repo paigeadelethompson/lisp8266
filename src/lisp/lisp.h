@@ -87,6 +87,7 @@ enum {
     T_ALIAS,
     T_LOC,
     T_FRAME,
+    T_RESERVE,
     T_MAX
 };
 
@@ -258,6 +259,8 @@ typedef struct Lisp {
     Machine m;                   /* abstract machine registers */
     void *run;                   /* innermost machine run (C stack) */
     int run_counter;
+    value reserve;               /* emergency block for error handling */
+    int in_error;
     value *mark_stack;
     uint32_t mark_top;
     uint32_t mark_cap;

@@ -4,10 +4,11 @@ Guidance for agents working on Lisp8266, a Scheme runtime for the ESP8266.
 
 ## Project summary
 
-- Target: Lolin NodeMCU V3 (ESP8266EX, 4 MB flash, 80 KB RAM).
+- Target: Lolin NodeMCU V3 (ESP8266EX, 4 MB flash, 160 KB user RAM).
 - Build system: PlatformIO. Device env `lolinv3`, host test env `native`.
 - Framework: `esp8266-rtos-sdk` (ESP8266 RTOS SDK 1.5 / FreeRTOS 7.5).
-- Language: C (gnu99). One FreeRTOS task owns the interpreter.
+- Language: C (gnu99). Scheme runs in FreeRTOS tasks serialized by a global
+  interpreter lock (GIL): only the GIL owner touches the Scheme heap.
 - The Scheme core in `src/lisp/` is portable C and must not include ESP headers.
 
 ## Build and test
@@ -88,6 +89,10 @@ after hardware changes.
    linked into a chain. The machine registers live in `L.m` and are saved and
    restored by the task switch; while the machine allocates, the chain that
    must survive must be reachable from `L.m.kont` (or a C local).
+9. **Raising an error must not need unbounded memory.** The unwind path draws
+   on the emergency block (`L.reserve`, `LISP_EMERGENCY_WORDS`) only while
+   `L.in_error` is set; normal code must never consume it, and unwinding must
+   stay allocation-free whenever there are no winders to run.
 
 ## Conventions
 

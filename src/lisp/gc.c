@@ -341,4 +341,6 @@ void lisp_gc(void)
     gc_sweep();
     L.gc_count++;
     L.in_gc = 0;
+    if (L.in_error && L.free_words > L.heap_words / 2)
+        L.in_error = 0;
 }

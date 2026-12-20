@@ -69,7 +69,7 @@ int main(int argc, char **argv)
         return 0;
     }
 
-    run_all(48 * 1024);
+    run_all(96 * 1024);
     run_all(256 * 1024);
 
     printf("TOTAL: %d checks, %d failures\n",

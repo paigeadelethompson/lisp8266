@@ -21,6 +21,24 @@ void lisp_plat_fatal(void)
     abort();
 }
 
+void lisp_plat_exit(int code)
+{
+    exit(code);
+}
+
+void lisp_plat_idle(void)
+{
+}
+
+int lisp_plat_break_requested(void)
+{
+    return 0;
+}
+
+void lisp_plat_gc_scan(void)
+{
+}
+
 int lisp_plat_console_read(void *buf, int len)
 {
     return (int)read(0, buf, (size_t)len);

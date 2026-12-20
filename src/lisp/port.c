@@ -6,6 +6,24 @@
 #include "lisp/lisp.h"
 
 #define PORT_NO_PEEK (-2)
+#define ARG(i) lisp_arg(args, i)
+
+static int need_index(value v, const char *who)
+{
+    if (!IS_FIXNUM(v))
+        lisp_error("%s: expected a non-negative integer", who);
+    intptr_t i = FIXNUM_VAL(v);
+    if (i < 0 || i > 0x7FFFFFFF)
+        lisp_error("%s: index out of range", who);
+    return (int)i;
+}
+
+static value need_bytevector(value v, const char *who)
+{
+    if (!IS_PTR(v) || VTYPE(v) != T_BYTEVECTOR)
+        lisp_error("%s: expected a bytevector", who);
+    return v;
+}
 
 /* ------------------------------------------------------------------ */
 /* Port objects                                                        */
@@ -13,13 +31,14 @@
 
 value make_port(int kind, int fd)
 {
-    value p = lisp_alloc(T_PORT, 6);
+    value p = lisp_alloc(T_PORT, 7);
     PORT_KIND(p) = (value)kind;
     PORT_FD(p) = (value)fd;
     PORT_BUF(p) = S_NIL;
     PORT_LEN(p) = 0;
     PORT_POS(p) = 0;
     PORT_PEEK(p) = (value)PORT_NO_PEEK;
+    PORT_OPEN(p) = S_TRUE;
     return p;
 }
 
@@ -48,6 +67,7 @@ static int port_raw_read(value p)
     case PORT_FILE_IN:
         return lisp_plat_read((int)PORT_FD(p), &c, 1) == 1 ? c : -1;
     case PORT_STRING_IN:
+    case PORT_BV_IN:
         if ((uint32_t)PORT_POS(p) < (uint32_t)PORT_LEN(p))
             return BV_BYTES(PORT_BUF(p))[PORT_POS(p)++];
         return -1;
@@ -99,6 +119,7 @@ void port_write_char(value p, int ch)
         lisp_plat_write((int)PORT_FD(p), &c, 1);
         break;
     case PORT_STRING_OUT:
+    case PORT_BV_OUT:
         string_out_reserve(p, 1);
         BV_BYTES(PORT_BUF(p))[PORT_POS(p)] = c;
         PORT_POS(p)++;
@@ -121,6 +142,7 @@ void port_write_bytes(value p, const void *bytes, size_t n)
         lisp_plat_write((int)PORT_FD(p), bytes, (int)n);
         break;
     case PORT_STRING_OUT:
+    case PORT_BV_OUT:
         string_out_reserve(p, (uint32_t)n);
         memcpy(BV_BYTES(PORT_BUF(p)) + PORT_POS(p), bytes, n);
         PORT_POS(p) += (value)n;
@@ -143,8 +165,8 @@ int port_close(value p)
                     (int)PORT_KIND(p) == PORT_FILE_OUT)) {
         lisp_plat_close(fd);
         PORT_FD(p) = (value)-1;
-        return 0;
     }
+    PORT_OPEN(p) = S_FALSE;
     return 0;
 }
 
@@ -210,7 +232,7 @@ static value prim_open_input_file(value args)
     path_arg(CAR(args), path, sizeof(path), "open-input-file");
     int fd = lisp_plat_open(path, 0, 0);
     if (fd < 0)
-        lisp_error("open-input-file: cannot open %s", path);
+        lisp_file_error("open-input-file: cannot open %s", path);
     return make_port(PORT_FILE_IN, fd);
 }
 
@@ -223,7 +245,7 @@ static value prim_open_output_file(value args)
         append = TRUTHY(CAR(CDR(args)));
     int fd = lisp_plat_open(path, 1, append);
     if (fd < 0)
-        lisp_error("open-output-file: cannot open %s", path);
+        lisp_file_error("open-output-file: cannot open %s", path);
     return make_port(PORT_FILE_OUT, fd);
 }
 
@@ -245,7 +267,8 @@ static value prim_input_port_p(value args)
     if (!IS_PTR(v) || VTYPE(v) != T_PORT)
         return S_FALSE;
     int k = (int)PORT_KIND(v);
-    return (k == PORT_CONSOLE_IN || k == PORT_FILE_IN || k == PORT_STRING_IN)
+    return (k == PORT_CONSOLE_IN || k == PORT_FILE_IN ||
+            k == PORT_STRING_IN || k == PORT_BV_IN)
         ? S_TRUE : S_FALSE;
 }
 
@@ -255,7 +278,8 @@ static value prim_output_port_p(value args)
     if (!IS_PTR(v) || VTYPE(v) != T_PORT)
         return S_FALSE;
     int k = (int)PORT_KIND(v);
-    return (k == PORT_CONSOLE_OUT || k == PORT_FILE_OUT || k == PORT_STRING_OUT)
+    return (k == PORT_CONSOLE_OUT || k == PORT_FILE_OUT ||
+            k == PORT_STRING_OUT || k == PORT_BV_OUT)
         ? S_TRUE : S_FALSE;
 }
 
@@ -360,12 +384,154 @@ static value prim_char_ready_p(value args)
 {
     value port = check_port(opt_port(args, 0, L.cur_in), "char-ready?");
     int k = (int)PORT_KIND(port);
-    if (k == PORT_STRING_IN)
+    if (k == PORT_STRING_IN || k == PORT_BV_IN)
         return (uint32_t)PORT_POS(port) < (uint32_t)PORT_LEN(port)
             ? S_TRUE : S_FALSE;
     if (k == PORT_CONSOLE_IN)
         return lisp_plat_console_pending() > 0 ? S_TRUE : S_FALSE;
     return S_FALSE;
+}
+
+static value prim_port_open_p(value args)
+{
+    value p = check_port(CAR(args), "port-open?");
+    return TRUTHY(PORT_OPEN(p)) ? S_TRUE : S_FALSE;
+}
+
+static value prim_textual_port_p(value args)
+{
+    value p = check_port(CAR(args), "textual-port?");
+    int k = (int)PORT_KIND(p);
+    return (k == PORT_BV_IN || k == PORT_BV_OUT) ? S_FALSE : S_TRUE;
+}
+
+static value prim_binary_port_p(value args)
+{
+    value p = check_port(CAR(args), "binary-port?");
+    int k = (int)PORT_KIND(p);
+    return (k == PORT_BV_IN || k == PORT_BV_OUT) ? S_TRUE : S_FALSE;
+}
+
+static value prim_read_string(value args)
+{
+    int k = need_index(ARG(0), "read-string");
+    value port = check_port(opt_port(args, 1, L.cur_in), "read-string");
+    if (k == 0)
+        return make_string("", 0);
+    value bv = make_bytevector((uint32_t)k);
+    int n = 0;
+    for (; n < k; n++) {
+        int c = port_read_char(port);
+        if (c < 0)
+            break;
+        BV_BYTES(bv)[n] = (uint8_t)c;
+    }
+    if (n == 0)
+        return S_EOF;
+    return make_string((const char *)BV_BYTES(bv), (size_t)n);
+}
+
+static value prim_read_u8(value args)
+{
+    value port = check_port(opt_port(args, 0, L.cur_in), "read-u8");
+    int c = port_read_char(port);
+    return c < 0 ? S_EOF : FIXNUM(c);
+}
+
+static value prim_peek_u8(value args)
+{
+    value port = check_port(opt_port(args, 0, L.cur_in), "peek-u8");
+    int c = port_peek_char(port);
+    return c < 0 ? S_EOF : FIXNUM(c);
+}
+
+static value prim_write_u8(value args)
+{
+    int c = need_index(ARG(0), "write-u8");
+    value port = check_port(opt_port(args, 1, L.cur_out), "write-u8");
+    port_write_char(port, c & 0xFF);
+    return S_VOID;
+}
+
+static value prim_read_bytevector(value args)
+{
+    int k = need_index(ARG(0), "read-bytevector");
+    value port = check_port(opt_port(args, 1, L.cur_in), "read-bytevector");
+    if (k == 0)
+        return make_bytevector(0);
+    value bv = make_bytevector((uint32_t)k);
+    int n = 0;
+    for (; n < k; n++) {
+        int c = port_read_char(port);
+        if (c < 0)
+            break;
+        BV_BYTES(bv)[n] = (uint8_t)c;
+    }
+    if (n == 0)
+        return S_EOF;
+    if ((uint32_t)n == BV_LEN(bv))
+        return bv;
+    value out = make_bytevector((uint32_t)n);
+    memcpy(BV_BYTES(out), BV_BYTES(bv), (size_t)n);
+    return out;
+}
+
+static value prim_write_bytevector(value args)
+{
+    value bv = need_bytevector(ARG(0), "write-bytevector");
+    value port = check_port(opt_port(args, 1, L.cur_out), "write-bytevector");
+    port_write_bytes(port, BV_BYTES(bv), BV_LEN(bv));
+    return S_VOID;
+}
+
+static value prim_open_input_bytevector(value args)
+{
+    value bv = need_bytevector(ARG(0), "open-input-bytevector");
+    value p = make_port(PORT_BV_IN, -1);
+    value copy = make_bytevector(BV_LEN(bv));
+    if (BV_LEN(bv))
+        memcpy(BV_BYTES(copy), BV_BYTES(bv), BV_LEN(bv));
+    PORT_BUF(p) = copy;
+    PORT_LEN(p) = (value)BV_LEN(bv);
+    return p;
+}
+
+static value prim_open_output_bytevector(value args)
+{
+    (void)args;
+    return make_port(PORT_BV_OUT, -1);
+}
+
+static value prim_get_output_bytevector(value args)
+{
+    value p = check_port(CAR(args), "get-output-bytevector");
+    if ((int)PORT_KIND(p) != PORT_BV_OUT)
+        lisp_error("get-output-bytevector: expected a bytevector output port");
+    value bv = make_bytevector((uint32_t)PORT_LEN(p));
+    if (PORT_LEN(p))
+        memcpy(BV_BYTES(bv), BV_BYTES(PORT_BUF(p)), (size_t)PORT_LEN(p));
+    return bv;
+}
+
+static value prim_set_current_input(value args)
+{
+    value old = L.cur_in;
+    L.cur_in = check_port(CAR(args), "set-current-input-port!");
+    return old;
+}
+
+static value prim_set_current_output(value args)
+{
+    value old = L.cur_out;
+    L.cur_out = check_port(CAR(args), "set-current-output-port!");
+    return old;
+}
+
+static value prim_set_current_error(value args)
+{
+    value old = L.cur_err;
+    L.cur_err = check_port(CAR(args), "set-current-error-port!");
+    return old;
 }
 
 static value prim_open_input_string(value args)
@@ -407,7 +573,7 @@ static value prim_delete_file(value args)
     char path[256];
     path_arg(CAR(args), path, sizeof(path), "delete-file");
     if (lisp_plat_unlink(path) != 0)
-        lisp_error("delete-file: cannot delete %s", path);
+        lisp_file_error("delete-file: cannot delete %s", path);
     return S_VOID;
 }
 
@@ -417,7 +583,7 @@ static value prim_rename_file(value args)
     path_arg(CAR(args), from, sizeof(from), "rename-file");
     path_arg(CAR(CDR(args)), to, sizeof(to), "rename-file");
     if (lisp_plat_rename(from, to) != 0)
-        lisp_error("rename-file: cannot rename %s", from);
+        lisp_file_error("rename-file: cannot rename %s", from);
     return S_VOID;
 }
 
@@ -427,7 +593,7 @@ static value prim_file_size(value args)
     path_arg(CAR(args), path, sizeof(path), "file-size");
     int fd = lisp_plat_open(path, 0, 0);
     if (fd < 0)
-        lisp_error("file-size: cannot open %s", path);
+        lisp_file_error("file-size: cannot open %s", path);
     long size = lisp_plat_size(fd);
     lisp_plat_close(fd);
     return make_integer(size);
@@ -495,6 +661,21 @@ static const LispPrim port_prims[] LISP_FLASH = {
     { "rename-file", prim_rename_file, 2, 2 },
     { "file-size", prim_file_size, 1, 1 },
     { "list-directory", prim_list_directory, 0, 1 },
+    { "port-open?", prim_port_open_p, 1, 1 },
+    { "textual-port?", prim_textual_port_p, 1, 1 },
+    { "binary-port?", prim_binary_port_p, 1, 1 },
+    { "read-string", prim_read_string, 1, 2 },
+    { "read-u8", prim_read_u8, 0, 1 },
+    { "peek-u8", prim_peek_u8, 0, 1 },
+    { "write-u8", prim_write_u8, 1, 2 },
+    { "read-bytevector", prim_read_bytevector, 1, 2 },
+    { "write-bytevector", prim_write_bytevector, 1, 2 },
+    { "open-input-bytevector", prim_open_input_bytevector, 1, 1 },
+    { "open-output-bytevector", prim_open_output_bytevector, 0, 0 },
+    { "get-output-bytevector", prim_get_output_bytevector, 1, 1 },
+    { "set-current-input-port!", prim_set_current_input, 1, 1 },
+    { "set-current-output-port!", prim_set_current_output, 1, 1 },
+    { "set-current-error-port!", prim_set_current_error, 1, 1 },
 };
 
 void lisp_port_init(void)

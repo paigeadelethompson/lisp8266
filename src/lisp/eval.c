@@ -25,6 +25,32 @@ void lisp_error(const char *fmt, ...)
     lisp_raise(make_error(make_string_cstr(buf), S_NIL));
 }
 
+static void error_kind(const char *kind, const char *fmt, va_list ap)
+    __attribute__((noreturn));
+
+static void error_kind(const char *kind, const char *fmt, va_list ap)
+{
+    char buf[160];
+    vsnprintf(buf, sizeof(buf), fmt, ap);
+    value msg = make_string_cstr(buf);
+    value k = lisp_intern(kind);
+    lisp_raise(make_error_kind(msg, S_NIL, k));
+}
+
+void lisp_read_error(const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    error_kind("read", fmt, ap);
+}
+
+void lisp_file_error(const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    error_kind("file", fmt, ap);
+}
+
 static void unwind_winders(value target)
 {
     while (L.winders != target) {
@@ -404,6 +430,42 @@ static value expand_quasiquote(value x, int depth)
     return list2(S_QUOTE, x);
 }
 
+static value expand_include(value expr)
+{
+    value forms = S_NIL, tail = S_NIL;
+    for (value files = CDR(expr); files != S_NIL; files = CDR(files)) {
+        value pathv = CAR(files);
+        if (!IS_PTR(pathv) || VTYPE(pathv) != T_STRING)
+            lisp_error("include: expected a string path");
+        char path[256];
+        size_t len = STR_LEN(pathv);
+        if (len >= sizeof(path))
+            lisp_error("include: path too long");
+        memcpy(path, STR_BYTES(pathv), len);
+        path[len] = '\0';
+
+        int fd = lisp_plat_open(path, 0, 0);
+        if (fd < 0)
+            lisp_file_error("include: cannot open %s", path);
+        value port = make_port(PORT_FILE_IN, fd);
+        for (;;) {
+            value form = lisp_read(port);
+            if (form == S_EOF)
+                break;
+            if (form == S_INCOMPLETE)
+                lisp_read_error("include: unexpected end of file in %s", path);
+            value cell = cons(form, S_NIL);
+            if (tail == S_NIL)
+                forms = cell;
+            else
+                SET_CDR(tail, cell);
+            tail = cell;
+        }
+        port_close(port);
+    }
+    return cons(S_BEGIN, forms);
+}
+
 static value expand_once(value expr)
 {
     value head = CAR(expr);
@@ -413,10 +475,13 @@ static value expand_once(value expr)
     value g = SYM_GLOBAL(head);
     if (IS_PTR(g) && VTYPE(g) == T_MACRO)
         return lisp_apply(MACRO_CLOSURE(g), CDR(expr));
+    if (IS_PTR(g) && VTYPE(g) == T_SYNTAX)
+        return lisp_syntax_expand(g, expr);
 
     if (head == S_LET) return expand_let(expr);
     if (head == S_LETSTAR) return expand_letstar(expr);
     if (head == S_LETREC) return expand_letrec(expr);
+    if (head == S_LETRECSTAR) return expand_letrec(expr);
     if (head == S_COND) return expand_cond(expr);
     if (head == S_CASE) return expand_case(expr);
     if (head == S_AND) return expand_and(expr);
@@ -425,6 +490,7 @@ static value expand_once(value expr)
     if (head == S_UNLESS) return expand_unless(expr);
     if (head == S_DO) return expand_do(expr);
     if (head == S_QQ) return expand_quasiquote(CAR(CDR(expr)), 1);
+    if (head == lisp_intern("include")) return expand_include(expr);
     return expr;
 }
 
@@ -459,8 +525,21 @@ static int is_define_form(value f)
 static value eval_define(value expr, value env)
 {
     value target = CAR(CDR(expr));
+    value name = is_pair(target) ? CAR(target) : target;
+
+    /* A definition is only allowed at the top level or in a body whose
+     * leading definitions were pre-scanned into a frame; otherwise it is
+     * an error (R7RS) instead of silently polluting the global env. */
+    if (env != S_NIL) {
+        value owner;
+        if (env_find(name, env, &owner) < 0) {
+            char buf[48];
+            sym_to_cbuf(name, buf, sizeof(buf));
+            lisp_error("definition in expression context: %s", buf);
+        }
+    }
+
     if (is_pair(target)) {
-        value name = CAR(target);
         value params = CDR(target);
         value lam = cons(S_LAMBDA, cons(params, CDR(CDR(expr))));
         value v = lisp_eval(lam, env);
@@ -614,14 +693,20 @@ static value eval_args(value args, value env)
 
 value lisp_eval(value expr, value env)
 {
-    if (L.eval_depth >= LISP_MAX_DEPTH)
+    if (L.eval_depth >= L.eval_max_depth)
         lisp_error("evaluation recursion limit exceeded");
     L.eval_depth++;
 
     value result = S_VOID;
     int expansions = 0;
+    static uint32_t safe_counter;
 
     for (;;) {
+        if ((++safe_counter & 0x3FFu) == 0) {
+            if (lisp_plat_break_requested())
+                lisp_error("interrupted");
+            lisp_plat_idle();
+        }
         if (is_pair(expr)) {
             value expanded = expand_once(expr);
             if (expanded != expr) {
@@ -676,8 +761,7 @@ value lisp_eval(value expr, value env)
                     expr = CAR(body);
                     continue;
                 }
-                if (head == S_DEFINE_MACRO) {
-                    value target = CAR(CDR(expr));
+                if (head == S_DEFINE_MACRO) {                    value target = CAR(CDR(expr));
                     value clo;
                     if (is_pair(target))
                         clo = make_closure(CDR(target), CDR(CDR(expr)), env);
@@ -688,6 +772,13 @@ value lisp_eval(value expr, value env)
                     value m = lisp_alloc(T_MACRO, 1);
                     MACRO_CLOSURE(m) = clo;
                     lisp_env_define(env, is_pair(target) ? CAR(target) : target, m);
+                    result = S_VOID;
+                    goto done;
+                }
+                if (head == S_DEFINE_SYNTAX) {
+                    value name = CAR(CDR(expr));
+                    value sx = lisp_make_syntax(CAR(CDR(CDR(expr))));
+                    lisp_env_define(env, name, sx);
                     result = S_VOID;
                     goto done;
                 }
@@ -991,6 +1082,24 @@ static value prim_error_object_irritants(value args)
     return ERR_IRR(v);
 }
 
+static value error_kind_p(value args, const char *kind)
+{
+    value v = CAR(args);
+    if (!IS_PTR(v) || VTYPE(v) != T_ERROR)
+        return S_FALSE;
+    return ERR_KIND(v) == lisp_intern(kind) ? S_TRUE : S_FALSE;
+}
+
+static value prim_read_error_p(value args)
+{
+    return error_kind_p(args, "read");
+}
+
+static value prim_file_error_p(value args)
+{
+    return error_kind_p(args, "file");
+}
+
 static value prim_force(value args)
 {
     value p = CAR(args);
@@ -1035,6 +1144,8 @@ static const LispPrim eval_prims[] LISP_FLASH = {
     { "error-object?", prim_error_object_p, 1, 1 },
     { "error-object-message", prim_error_object_message, 1, 1 },
     { "error-object-irritants", prim_error_object_irritants, 1, 1 },
+    { "read-error?", prim_read_error_p, 1, 1 },
+    { "file-error?", prim_file_error_p, 1, 1 },
     { "force", prim_force, 1, 1 },
     { "promise?", prim_promise_p, 1, 1 },
     { "make-promise", prim_make_promise, 1, 1 },

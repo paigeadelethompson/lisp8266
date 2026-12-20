@@ -16,7 +16,8 @@ static const char *const well_known_names[K_COUNT] LISP_FLASH = {
     "quote", "if", "lambda", "define", "set!", "begin",
     "let", "let*", "letrec", "cond", "case", "and", "or",
     "when", "unless", "do", "quasiquote", "unquote", "unquote-splicing",
-    "define-macro", "guard", "else", "=>", "delay", "force"
+    "define-macro", "guard", "else", "=>", "delay", "force",
+    "define-syntax", "letrec*"
 };
 
 /* ------------------------------------------------------------------ */
@@ -226,9 +227,19 @@ value make_integer(int64_t n)
 
 value make_error(value msg, value irritants)
 {
-    value e = lisp_alloc(T_ERROR, 2);
+    value e = lisp_alloc(T_ERROR, 3);
     ERR_MSG(e) = msg;
     ERR_IRR(e) = irritants;
+    ERR_KIND(e) = lisp_intern("error");
+    return e;
+}
+
+value make_error_kind(value msg, value irritants, value kind)
+{
+    value e = lisp_alloc(T_ERROR, 3);
+    ERR_MSG(e) = msg;
+    ERR_IRR(e) = irritants;
+    ERR_KIND(e) = kind;
     return e;
 }
 
@@ -319,6 +330,7 @@ void lisp_init(void *heap_mem, size_t heap_bytes)
     L.cur_out = S_NIL;
     L.cur_err = S_NIL;
     L.cont_value = S_UNDEF;
+    L.eval_max_depth = LISP_MAX_DEPTH;
 
     if (!L.stack_top) {
         /* best effort anchor: covers frames below this one */

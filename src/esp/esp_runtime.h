@@ -13,6 +13,7 @@ int esp_console_getc_timeout(int ms);
 int esp_console_getc_blocking(void);
 void esp_console_putc(int c);
 void esp_console_printf(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+void esp_break_clear(void);
 
 /* filesystem */
 int esp_fs_init(void);
@@ -42,6 +43,13 @@ void hw_pwm_init(void);
 void hw_timer_init(void);
 void hw_wifi_init(void);
 void hw_net_init(void);
+void hw_tasks_init(void);
+
+/* concurrency (GIL + FreeRTOS tasks) */
+void esp_tasks_init(void);
+void esp_tasks_yield(void);
+void esp_tasks_sleep(int ms);
+int esp_tasks_active(void);
 
 /* dispatchers (called from the event pump in the Scheme task) */
 void hw_gpio_dispatch(int pin, int arg2);
@@ -51,5 +59,10 @@ void hw_wifi_dispatch(int event, int arg2);
 /* REPL */
 void esp_repl(void);
 void esp_boot_fs(void);
+
+/* Exported by libpp but missing from the SDK headers. */
+void system_soft_wdt_feed(void);
+void system_soft_wdt_stop(void);
+void system_soft_wdt_restart(void);
 
 #endif

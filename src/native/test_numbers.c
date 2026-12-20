@@ -87,4 +87,22 @@ void test_numbers(void)
     test_check_expr("(guard (e (#t 'err)) (quotient 1 0))", "err");
     test_check_expr("(guard (e (#t 'err)) (+ 1 \"x\"))", "err");
     test_check_expr("(guard (e (#t 'err)) (car 5))", "err");
+
+    /* R7RS extras */
+    test_check_expr("(call-with-values (lambda () (floor/ 7 2)) list)", "(3 1)");
+    test_check_expr("(call-with-values (lambda () (floor/ -7 2)) list)", "(-4 1)");
+    test_check_expr("(call-with-values (lambda () (truncate/ -7 2)) list)", "(-3 -1)");
+    test_check_expr("(floor-quotient -7 2)", "-4");
+    test_check_expr("(floor-remainder -7 2)", "1");
+    test_check_expr("(truncate-quotient -7 2)", "-3");
+    test_check_expr("(truncate-remainder -7 2)", "-1");
+    test_check_expr("(call-with-values (lambda () (exact-integer-sqrt 17)) list)", "(4 1)");
+    test_check_expr("(call-with-values (lambda () (exact-integer-sqrt 16)) list)", "(4 0)");
+    test_check_expr("(exp 0)", "1.0");
+    test_check_expr("(log 1)", "0.0");
+    test_check_expr("(sin 0)", "0.0");
+    test_check_expr("(< 0.785  (atan 1 1) 0.786)", "#t");
+    test_check_expr("(nan? (/ 0.0 0.0))", "#t");
+    test_check_expr("(finite? 1)", "#t");
+    test_check_expr("(infinite? (/ 1.0 0.0))", "#t");
 }

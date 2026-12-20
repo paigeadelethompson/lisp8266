@@ -59,58 +59,88 @@ static void gc_mark(value v)
     }
 }
 
+static uint32_t payload_words(value v)
+{
+    uint32_t size = HDR_SIZE(VHDR(v));
+    return size > 0 ? size - 1 : 0;
+}
+
+/* Bounds-checked field access: conservative marking can hand us an interior
+ * pointer whose "header" is just object data, so never read past the block. */
+static value field(value v, uint32_t i)
+{
+    return i < payload_words(v) ? VPAY(v)[i] : S_NIL;
+}
+
 static void gc_trace(value v)
 {
     switch (VTYPE(v)) {
     case T_PAIR:
-        gc_mark(CAR(v));
-        gc_mark(CDR(v));
+        gc_mark(field(v, 0));
+        gc_mark(field(v, 1));
         break;
     case T_SYMBOL:
-        gc_mark(SYM_GLOBAL(v));
-        gc_mark(SYM_NEXT(v));
+        gc_mark(field(v, 0));
+        gc_mark(field(v, 1));
         break;
     case T_VECTOR: {
+        uint32_t pw = payload_words(v);
+        uint32_t max = pw > 0 ? pw - 1 : 0;
         uint32_t n = VEC_LEN(v);
+        if (n > max)
+            n = max;
         for (uint32_t i = 0; i < n; i++)
-            gc_mark(VEC_REF(v, i));
+            gc_mark(VPAY(v)[1 + i]);
         break;
     }
     case T_CLOSURE:
-        gc_mark(CLO_PARAMS(v));
-        gc_mark(CLO_BODY(v));
-        gc_mark(CLO_ENV(v));
+        gc_mark(field(v, 0));
+        gc_mark(field(v, 1));
+        gc_mark(field(v, 2));
         break;
     case T_ENV: {
-        gc_mark(ENV_PARENT(v));
+        uint32_t pw = payload_words(v);
+        gc_mark(field(v, 0));
+        uint32_t max = pw > 2 ? pw - 2 : 0;
         uint32_t n = ENV_COUNT(v) * 2;
+        if (n > max)
+            n = max;
         for (uint32_t i = 0; i < n; i++)
             gc_mark(VPAY(v)[2 + i]);
         break;
     }
     case T_PORT:
-        gc_mark(PORT_BUF(v));
+        gc_mark(field(v, 2));
         break;
     case T_ERROR:
-        gc_mark(ERR_MSG(v));
-        gc_mark(ERR_IRR(v));
+        gc_mark(field(v, 0));
+        gc_mark(field(v, 1));
+        gc_mark(field(v, 2));
         break;
     case T_PROMISE:
-        gc_mark(PROM_EXPR(v));
-        gc_mark(PROM_ENV(v));
-        gc_mark(PROM_DONE(v));
-        gc_mark(PROM_VAL(v));
+        gc_mark(field(v, 0));
+        gc_mark(field(v, 1));
+        gc_mark(field(v, 2));
+        gc_mark(field(v, 3));
         break;
     case T_CONTINUATION:
-        gc_mark(CONT_WINDERS(v));
+        gc_mark(field(v, 0));
         break;
     case T_MACRO:
-        gc_mark(MACRO_CLOSURE(v));
+        gc_mark(field(v, 0));
+        break;
+    case T_SYNTAX:
+        gc_mark(field(v, 0));
+        gc_mark(field(v, 1));
         break;
     case T_VALUES: {
+        uint32_t pw = payload_words(v);
+        uint32_t max = pw > 0 ? pw - 1 : 0;
         uint32_t n = VALUES_COUNT(v);
+        if (n > max)
+            n = max;
         for (uint32_t i = 0; i < n; i++)
-            gc_mark(VALUES_REF(v, i));
+            gc_mark(VPAY(v)[1 + i]);
         break;
     }
     default:
@@ -174,6 +204,18 @@ static void gc_scan_stack(void)
     __asan_unpoison_memory_region((void const volatile *)sp, top - sp);
 #endif
 
+    scan_region((void *)sp, (size_t)(top - sp));
+}
+
+void lisp_gc_scan_stack_range(void *lo, void *hi)
+{
+    uintptr_t sp = (uintptr_t)lo;
+    uintptr_t top = (uintptr_t)hi;
+    if (sp > top) {
+        uintptr_t t = sp;
+        sp = top;
+        top = t;
+    }
     scan_region((void *)sp, (size_t)(top - sp));
 }
 
@@ -252,6 +294,7 @@ void lisp_gc(void)
     for (int i = 0; i < L.nroot_regions; i++)
         scan_region(L.root_regions[i].start, L.root_regions[i].bytes);
     gc_scan_stack();
+    lisp_plat_gc_scan();
     gc_drain();
 
     /*

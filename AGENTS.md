@@ -46,10 +46,13 @@ after hardware changes.
 - `src/lisp/reader.c`, `printer.c` - textual I/O.
 - `src/lisp/eval.c` - evaluator, special forms, macro expansion, errors,
   continuations.
+- `src/lisp/syntax.c` - `syntax-rules` pattern matching and template expansion.
 - `src/lisp/prim.c` - core primitives and standard procedures.
 - `src/lisp/port.c` - ports and file/console I/O through the platform layer.
 - `src/esp/` - hardware bindings; each module registers primitives with
   `lisp_define_prim`.
+- `src/esp/tasks.c` - concurrency: FreeRTOS tasks serialized by a global
+  interpreter lock, with GC stack scanning for blocked tasks.
 - `src/main.c` - `user_init`, FreeRTOS tasks, boot sequence.
 - `src/boot/boot.c` - tiny boot library embedded in flash.
 - `data/init.scm` - extended library, loaded from SPIFFS at boot if present.
@@ -58,8 +61,10 @@ after hardware changes.
 
 ## Invariants
 
-1. **Only the Scheme task touches the Scheme heap.** ISRs, Wi-Fi callbacks and
-   timer callbacks may only enqueue events or set flags.
+1. **Only the task holding the interpreter lock (GIL) touches the Scheme
+   heap.** ISRs, Wi-Fi callbacks and timer callbacks may only enqueue events
+   or set flags.  A blocked Scheme task's stack is scanned by the collector;
+   record its stack range (and spilled registers) before releasing the GIL.
 2. **No `malloc` in the interpreter after init.** Use the fixed Scheme heap.
    C-side buffers are allocated at startup or use the SDK heap outside the
    interpreter (mark stack, SPIFFS buffers, task stacks).

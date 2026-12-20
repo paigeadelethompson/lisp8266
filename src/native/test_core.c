@@ -106,4 +106,20 @@ void test_core(void)
     test_check_expr("(begin (define-macro (swap! a b) `(let ((tmp ,a)) (set! ,a ,b) (set! ,b tmp))) (define p 1) (define q 2) (swap! p q) (list p q))", "(2 1)");
     test_check_expr("(let ((x 2)) `(x ,x))", "(x 2)");
     test_check_expr("`#(1 ,(+ 1 1))", "#(1 2)");
+
+    /* R7RS extras */
+    test_check_expr("(make-list 3 'x)", "(x x x)");
+    test_check_expr("(let ((l (list 1 2 3))) (list-set! l 1 9) l)", "(1 9 3)");
+    test_check_expr("(let ((v (vector 1 2 3 4))) (vector-copy! v 1 v 0 2) v)", "#(1 1 2 4)");
+    test_check_expr("(let ((s (make-string 4 #\\-))) (string-copy! s 1 \"ab\") s)", "\"-ab-\"");
+    test_check_expr("(let ((b (make-bytevector 4 0))) (bytevector-copy! b 1 #u8(7 8)) b)", "#u8(0 7 8 0)");
+    test_check_expr("(digit-value #\\7)", "7");
+    test_check_expr("(digit-value #\\a)", "#f");
+    test_check_expr("(char-foldcase #\\A)", "#\\a");
+    test_check_expr("(string-foldcase \"AbC\")", "\"abc\"");
+    test_check_expr("(square 5)", "25");
+    test_check_expr("(square 1.5)", "2.25");
+    test_check_expr("(features)", "(lisp8266 r7rs ieee-float)");
+    test_check_expr("(interaction-environment)", "()");
+    test_check_expr("(environment '(scheme base))", "()");
 }

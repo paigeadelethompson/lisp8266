@@ -83,4 +83,49 @@ void test_control(void)
     test_check_expr("(fold-right cons '() '(1 2 3))", "(1 2 3)");
     test_check_expr("(sort < '(3 1 2))", "(1 2 3)");
     test_check_expr("(let ((p (make-parameter 1))) (list (p) (parameterize ((p 2)) (p)) (p)))", "(1 2 1)");
+
+    /* R7RS binding forms and records */
+    test_check_expr("(let-values (((a b) (values 1 2))) (+ a b))", "3");
+    test_check_expr("(let-values (((a) 1) ((b) 2)) (list a b))", "(1 2)");
+    test_check_expr("(letrec* ((x 1) (y (+ x 1))) y)", "2");
+    test_check_expr("(guard (e (#t 'err)) (let ((x 1)) x (define y 2)))", "err");
+    test_check_expr("(begin (define-values (x y) (values 10 20)) (+ x y))", "30");
+    test_check_expr("((case-lambda (() 'zero) ((x) x) ((x y) (+ x y))) 1 2)", "3");
+    test_check_expr("((case-lambda (() 'zero) ((x) x)) 5)", "5");
+    test_check_expr("((case-lambda (() 'zero) ((x) x)))", "zero");
+    test_check_expr("(begin (define-record-type point (make-point x y) point?"
+                    " (x point-x set-point-x!) (y point-y))"
+                    " (define p (make-point 1 2))"
+                    " (list (point? p) (point-x p) (point-y p)"
+                    "       (begin (set-point-x! p 9) (point-x p))))",
+                    "(#t 1 2 9)");
+    test_check_expr("(cond-expand (lisp8266 'yes) (else 'no))", "yes");
+    test_check_expr("(cond-expand ((and r7rs (not no-such-feature)) 'yes) (else 'no))", "yes");
+    test_check_expr("(cond-expand (no-such-feature 'yes) (else 'no))", "no");
+    test_check_expr("(begin (define p (open-output-string))"
+                    " (parameterize ((current-output-port p)) (display \"x\"))"
+                    " (get-output-string p))", "\"x\"");
+
+    /* syntax-rules */
+    test_check_expr("(begin (define-syntax my-if"
+                    "  (syntax-rules () ((_ c a b) (cond (c a) (else b)))))"
+                    " (my-if #t 1 2))", "1");
+    test_check_expr("(begin (define-syntax my-or"
+                    "  (syntax-rules () ((_) #f) ((_ x) x)"
+                    "    ((_ x rest ...) (let ((t x)) (if t t (my-or rest ...))))))"
+                    " (my-or #f #f 7))", "7");
+    test_check_expr("(begin (define-syntax my-cond"
+                    "  (syntax-rules (else)"
+                    "    ((_ (else e)) e)"
+                    "    ((_ (c e) rest ...) (if c e (my-cond rest ...)))))"
+                    " (my-cond (#f 1) (else 2)))", "2");
+    test_check_expr("(begin (define-syntax build-list"
+                    "  (syntax-rules () ((_ x ...) (list x ...))))"
+                    " (build-list 1 2 3))", "(1 2 3)");
+    test_check_expr("(begin (define-syntax swap!"
+                    "  (syntax-rules () ((_ a b) (let ((tmp a)) (set! a b) (set! b tmp)))))"
+                    " (define p 1) (define q 2) (swap! p q) (list p q))", "(2 1)");
+    test_check_expr("(begin (define-syntax nested"
+                    "  (syntax-rules () ((_ (a b) ...) (list (cons a b) ...))))"
+                    " (nested (1 2) (3 4)))", "((1 . 2) (3 . 4))");
 }

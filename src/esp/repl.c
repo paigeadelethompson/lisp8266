@@ -71,6 +71,7 @@ static int read_line(char *buf, int max, const char *prompt)
             break;
         }
         if (c == 3) {
+            esp_break_clear();
             out_cstr("^C\r\n");
             return -1;
         }
@@ -137,6 +138,7 @@ static void print_error(value err)
  */
 static int repl_eval(const char *text, int len)
 {
+    esp_break_clear();
     value port = make_string_input_port(text, (size_t)len);
     int incomplete = 0;
 

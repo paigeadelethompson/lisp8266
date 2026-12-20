@@ -105,12 +105,14 @@ version, and a serial file uploader is on the roadmap.)
 
 ## Scheme dialect
 
-An R7RS-small-style Scheme with proper tail calls, closures, `let`-family
-forms, `cond`/`case`/`do`, quasiquotation, `define-macro`, `guard`/`raise`,
-`call/cc` (escape continuations), `dynamic-wind`, multiple values, promises,
-string/file/console ports, and exact/inexact numbers. See
+An R7RS-small-style Scheme with proper tail calls, closures, the
+`let`-family forms (`let`, `let*`, `letrec`, `letrec*`, `let-values`),
+`cond`/`case`/`do`, quasiquotation, `define-macro` and `syntax-rules`,
+`guard`/`raise`, `call/cc` (escape continuations), `dynamic-wind`, multiple
+values, promises, records, parameter objects, string/bytevector/file/console
+ports, and exact/inexact numbers. See
 [docs/scheme.md](docs/scheme.md) for the supported subset and the known
-deviations (no bignums/rationals, byte strings, no `syntax-rules` yet).
+deviations (no bignums/rationals, byte strings, non-hygienic macros).
 
 ## Hardware API
 
@@ -119,12 +121,14 @@ composes with the language:
 
 ```
 System    (chip-id) (sdk-version) (heap-stats) (gc) (reset) (deep-sleep us)
-          (rtc-ref n) (rtc-set! n v) (cpu-freq 160) (delay ms) (delay-us us)
+          (light-sleep us) (rtc-ref n) (rtc-set! n v) (cpu-freq 160)
+          (delay ms) (delay-us us) (watchdog-feed)
 GPIO      (pin-mode p 'output) (pin-write p v) (pin-read p) (pin-toggle p)
           (pin-on-irq p 'rising proc) (pin-off-irq p)
 ADC       (adc-read) (adc-mv)
 PWM       (pwm-init freq pin ...) (pwm-set ch duty) (pwm-duty ch) (pwm-stop)
 Timers    (after ms thunk) (every ms thunk) (cancel-timer h) (service-events)
+Tasks     (spawn thunk) (task-yield) (task-sleep ms) (task-id) (task-count)
 Files     (file-exists? p) (open-input-file p) (open-output-file p)
           (delete-file p) (rename-file a b) (file-size p) (list-directory [p])
 Wi-Fi     (wifi-mode 'station) (wifi-connect "ssid" "pass") (wifi-disconnect)
@@ -183,11 +187,14 @@ pio run -e lolinv3
 
 ## Status
 
-Verified on hardware: REPL over UART, SPIFFS file I/O, the Scheme core
-(interpreter, GC, macros, error handling), and the host test suite.
+Verified on hardware: REPL over UART with interrupt-driven RX and Ctrl-C
+break, SPIFFS file I/O, the Scheme core (interpreter, GC, macros, `syntax-rules`,
+error handling, concurrency via `spawn`), timers, and the host test suite.
 
 Implemented but not yet validated on hardware: GPIO/interrupts, ADC, PWM,
-timers, Wi-Fi station/AP/scan, TCP/UDP sockets, DNS.
+Wi-Fi station/AP/scan, TCP/UDP sockets, DNS, watchdog primitives, light
+sleep.
 
-Not implemented yet: `syntax-rules`, full re-entrant continuations, TLS,
-HTTP, mDNS, OTA updates, ESP-NOW, SmartConfig, SD card support.
+Not implemented yet: full re-entrant continuations, hygienic macros, source
+locations/backtraces, TLS, HTTP, mDNS, OTA updates, ESP-NOW, SmartConfig,
+SD card support.

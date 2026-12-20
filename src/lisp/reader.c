@@ -189,9 +189,9 @@ static value read_atom(value port)
     char tok[TOKEN_MAX];
     int n = read_token(port, tok, sizeof(tok));
     if (n < 0)
-        lisp_error("read: token too long");
+        lisp_read_error("read: token too long");
     if (n == 0)
-        lisp_error("read: unexpected character");
+        lisp_read_error("read: unexpected character");
 
     value num;
     if (lisp_parse_number(tok, (size_t)n, &num))
@@ -224,7 +224,7 @@ static value read_list(value port)
                 tok[0] = '.';
                 int len = read_token(port, tok + 1, (int)sizeof(tok) - 1);
                 if (len < 0)
-                    lisp_error("read: token too long");
+                    lisp_read_error("read: token too long");
                 int total = len + 1;
                 value item;
                 if (!lisp_parse_number(tok, (size_t)total, &item))
@@ -241,7 +241,7 @@ static value read_list(value port)
             }
             int c2 = skip_ws(port);
             if (c2 != ')' && c2 != ']')
-                lisp_error("read: bad dotted list");
+                lisp_read_error("read: bad dotted list");
             port_read_char(port);
             if (tail == S_NIL)
                 return last;
@@ -267,7 +267,7 @@ static value list_to_vector(value list)
 {
     int n = lisp_list_length(list);
     if (n < 0)
-        lisp_error("read: bad vector");
+        lisp_read_error("read: bad vector");
     value v = make_vector((uint32_t)n);
     for (int i = 0; i < n; i++, list = CDR(list))
         VEC_SET(v, i, CAR(list));
@@ -278,12 +278,12 @@ static value list_to_bytevector(value list)
 {
     int n = lisp_list_length(list);
     if (n < 0)
-        lisp_error("read: bad bytevector");
+        lisp_read_error("read: bad bytevector");
     value v = make_bytevector((uint32_t)n);
     for (int i = 0; i < n; i++, list = CDR(list)) {
         value x = CAR(list);
         if (!IS_FIXNUM(x) || FIXNUM_VAL(x) < 0 || FIXNUM_VAL(x) > 255)
-            lisp_error("read: bytevector element out of range");
+            lisp_read_error("read: bytevector element out of range");
         BV_BYTES(v)[i] = (uint8_t)FIXNUM_VAL(x);
     }
     return v;
@@ -327,7 +327,7 @@ static int read_char_literal(value port)
         }
         return v;
     }
-    lisp_error("read: unknown character name #\\%s", name);
+    lisp_read_error("read: unknown character name #\\%s", name);
 }
 
 static value read_hash_body(value port, int c2)
@@ -338,7 +338,7 @@ static value read_hash_body(value port, int c2)
     }
     if (c2 == 'u') {
         if (port_read_char(port) != '8' || port_read_char(port) != '(')
-            lisp_error("read: expected #u8(");
+            lisp_read_error("read: expected #u8(");
         value l = read_list(port);
         return l == S_INCOMPLETE ? l : list_to_bytevector(l);
     }
@@ -355,13 +355,13 @@ static value read_hash_body(value port, int c2)
         tok[0] = (char)c2;
         int n = read_token(port, tok + 1, (int)sizeof(tok) - 1);
         if (n < 0)
-            lisp_error("read: token too long");
+            lisp_read_error("read: token too long");
         n++;
         if ((tok[0] == 't' && (n == 1 || strcmp(tok, "true") == 0)))
             return S_TRUE;
         if ((tok[0] == 'f' && (n == 1 || strcmp(tok, "false") == 0)))
             return S_FALSE;
-        lisp_error("read: bad boolean literal");
+        lisp_read_error("read: bad boolean literal");
     }
     if (c2 == 'x' || c2 == 'b' || c2 == 'o' || c2 == 'd' || c2 == 'e' ||
         c2 == 'i') {
@@ -370,14 +370,14 @@ static value read_hash_body(value port, int c2)
         tok[1] = (char)c2;
         int n = read_token(port, tok + 2, (int)sizeof(tok) - 2);
         if (n < 0)
-            lisp_error("read: token too long");
+            lisp_read_error("read: token too long");
         n += 2;
         value num;
         if (!lisp_parse_number(tok, (size_t)n, &num))
-            lisp_error("read: bad number literal");
+            lisp_read_error("read: bad number literal");
         return num;
     }
-    lisp_error("read: unsupported # syntax");
+    lisp_read_error("read: unsupported # syntax");
 }
 
 static value read_datum(value port)
@@ -432,7 +432,7 @@ static value read_datum(value port)
         }
         if (c == ')' || c == ']') {
             port_read_char(port);
-            lisp_error("read: unexpected ')'");
+            lisp_read_error("read: unexpected ')'");
         }
         if (c == '\'') {
             port_read_char(port);

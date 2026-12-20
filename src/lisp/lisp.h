@@ -83,6 +83,7 @@ enum {
     T_CONTINUATION,
     T_MACRO,
     T_VALUES,
+    T_SYNTAX,
     T_MAX
 };
 
@@ -135,11 +136,13 @@ enum {
 #define PORT_LEN(v)  VPAY(v)[3]
 #define PORT_POS(v)  VPAY(v)[4]
 #define PORT_PEEK(v) VPAY(v)[5]
+#define PORT_OPEN(v) VPAY(v)[6]
 
 #define INT_VAL(v) ((int32_t)VPAY(v)[0])
 
 #define ERR_MSG(v) VPAY(v)[0]
 #define ERR_IRR(v) VPAY(v)[1]
+#define ERR_KIND(v) VPAY(v)[2]
 
 #define PROM_EXPR(v) VPAY(v)[0]
 #define PROM_ENV(v)  VPAY(v)[1]
@@ -211,6 +214,7 @@ typedef struct Lisp {
     value raised;
     value cont_value;
     int eval_depth;
+    int eval_max_depth;
     value winders;
     uint32_t gensym_counter;
     value cur_in;
@@ -235,6 +239,7 @@ enum {
     K_LET, K_LETSTAR, K_LETREC, K_COND, K_CASE, K_AND, K_OR,
     K_WHEN, K_UNLESS, K_DO, K_QUASIQUOTE, K_UNQUOTE, K_UNQUOTE_SPLICING,
     K_DEFINE_MACRO, K_GUARD, K_ELSE, K_ARROW, K_DELAY, K_FORCE,
+    K_DEFINE_SYNTAX, K_LETRECSTAR,
     K_COUNT
 };
 extern value lisp_syms[K_COUNT];
@@ -263,6 +268,8 @@ extern value lisp_syms[K_COUNT];
 #define S_ARROW   lisp_syms[K_ARROW]
 #define S_DELAY   lisp_syms[K_DELAY]
 #define S_FORCE   lisp_syms[K_FORCE]
+#define S_DEFINE_SYNTAX lisp_syms[K_DEFINE_SYNTAX]
+#define S_LETRECSTAR lisp_syms[K_LETRECSTAR]
 
 /* Port kinds. */
 enum {
@@ -271,7 +278,9 @@ enum {
     PORT_FILE_IN,
     PORT_FILE_OUT,
     PORT_STRING_IN,
-    PORT_STRING_OUT
+    PORT_STRING_OUT,
+    PORT_BV_IN,
+    PORT_BV_OUT
 };
 
 /* ------------------------------------------------------------------ */
@@ -296,6 +305,7 @@ value make_bytevector(uint32_t len);
 value make_flonum(double d);
 value make_integer(int64_t n);
 value make_error(value msg, value irritants);
+value make_error_kind(value msg, value irritants, value kind);
 value make_port(int kind, int fd);
 value make_string_input_port(const char *s, size_t len);
 value make_string_output_port(void);
@@ -304,6 +314,8 @@ int lisp_list_length(value list);
 value lisp_arg(value args, int i);
 
 void lisp_error(const char *fmt, ...) __attribute__((noreturn, format(printf, 1, 2)));
+void lisp_read_error(const char *fmt, ...) __attribute__((noreturn, format(printf, 1, 2)));
+void lisp_file_error(const char *fmt, ...) __attribute__((noreturn, format(printf, 1, 2)));
 void lisp_raise(value v) __attribute__((noreturn));
 
 void lisp_define_prim(const LispPrim *def);
@@ -335,6 +347,9 @@ void port_write_bytes(value p, const void *bytes, size_t n);
 void port_flush(value p);
 int port_close(value p);
 
+value lisp_make_syntax(value spec);
+value lisp_syntax_expand(value sx, value form);
+
 /* Boot library (embedded Scheme source). */
 extern const char lisp_boot_scm[];
 
@@ -364,6 +379,23 @@ int lisp_plat_list(const char *dir,
 
 /* Called when an error escapes all handlers. Must not return. */
 void lisp_plat_fatal(void) __attribute__((noreturn));
+
+/* Terminate the runtime (native: process exit, device: reboot). */
+void lisp_plat_exit(int code) __attribute__((noreturn));
+
+/* Periodic safe point used by the evaluator: service platform events,
+ * feed the watchdog, etc.  Must not allocate unboundedly. */
+void lisp_plat_idle(void);
+
+/* Non-zero (and cleared) when the user asked to interrupt evaluation. */
+int lisp_plat_break_requested(void);
+
+/* Scan an additional stack range conservatively (used by the collector for
+ * blocked Scheme tasks). */
+void lisp_gc_scan_stack_range(void *lo, void *hi);
+
+/* Platform hook: scan stacks of other blocked Scheme tasks. */
+void lisp_plat_gc_scan(void);
 
 /* Called by lisp_init for platform-specific startup (may be empty). */
 void lisp_plat_init(void);

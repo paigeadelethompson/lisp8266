@@ -16,6 +16,16 @@ static int is_pair(value v)
     return IS_PTR(v) && VTYPE(v) == T_PAIR;
 }
 
+static value nth_or_nil(value list, int i)
+{
+    while (i-- > 0) {
+        if (!is_pair(list))
+            return S_NIL;
+        list = CDR(list);
+    }
+    return is_pair(list) ? CAR(list) : S_NIL;
+}
+
 static value need_pair(value v, const char *who)
 {
     if (!is_pair(v))
@@ -1176,9 +1186,9 @@ static value prim_list_to_string(value args)
 static value prim_string_copy(value args)
 {
     value s = need_string(ARG(0), "string-copy");
-    int start = CDR(args) != S_NIL ? need_index(CAR(CDR(args)), "string-copy") : 0;
-    int end = CDR(CDR(args)) != S_NIL ? need_index(CAR(CDR(CDR(args))), "string-copy")
-                                     : (int)STR_LEN(s);
+    value sv = nth_or_nil(args, 1), ev = nth_or_nil(args, 2);
+    int start = sv != S_NIL ? need_index(sv, "string-copy") : 0;
+    int end = ev != S_NIL ? need_index(ev, "string-copy") : (int)STR_LEN(s);
     if ((uint32_t)start > STR_LEN(s) || start > end || (uint32_t)end > STR_LEN(s))
         lisp_error("string-copy: index out of range");
     return make_string(STR_BYTES(s) + start, (size_t)(end - start));
@@ -1311,9 +1321,9 @@ static value prim_vector_fill(value args)
 static value prim_vector_copy(value args)
 {
     value v = need_vector(ARG(0), "vector-copy");
-    int start = CDR(args) != S_NIL ? need_index(CAR(CDR(args)), "vector-copy") : 0;
-    int end = CDR(CDR(args)) != S_NIL ? need_index(CAR(CDR(CDR(args))), "vector-copy")
-                                     : (int)VEC_LEN(v);
+    value sv = nth_or_nil(args, 1), ev = nth_or_nil(args, 2);
+    int start = sv != S_NIL ? need_index(sv, "vector-copy") : 0;
+    int end = ev != S_NIL ? need_index(ev, "vector-copy") : (int)VEC_LEN(v);
     if (start > end || (uint32_t)end > VEC_LEN(v))
         lisp_error("vector-copy: index out of range");
     value out = make_vector((uint32_t)(end - start));
@@ -1394,9 +1404,9 @@ static value prim_bytevector_u8_set(value args)
 static value prim_bytevector_copy(value args)
 {
     value v = need_bytevector(ARG(0), "bytevector-copy");
-    int start = CDR(args) != S_NIL ? need_index(CAR(CDR(args)), "bytevector-copy") : 0;
-    int end = CDR(CDR(args)) != S_NIL ? need_index(CAR(CDR(CDR(args))), "bytevector-copy")
-                                     : (int)BV_LEN(v);
+    value sv = nth_or_nil(args, 1), ev = nth_or_nil(args, 2);
+    int start = sv != S_NIL ? need_index(sv, "bytevector-copy") : 0;
+    int end = ev != S_NIL ? need_index(ev, "bytevector-copy") : (int)BV_LEN(v);
     if (start > end || (uint32_t)end > BV_LEN(v))
         lisp_error("bytevector-copy: index out of range");
     value out = make_bytevector((uint32_t)(end - start));
@@ -1560,6 +1570,309 @@ static value prim_gc(value args)
 /* Registration                                                        */
 /* ------------------------------------------------------------------ */
 
+/* ------------------------------------------------------------------ */
+/* R7RS extras                                                         */
+/* ------------------------------------------------------------------ */
+
+static value values2(value a, value b)
+{
+    value v = lisp_alloc(T_VALUES, 3);
+    VPAY(v)[0] = 2;
+    VPAY(v)[1] = a;
+    VPAY(v)[2] = b;
+    return v;
+}
+
+static value prim_square(value args)
+{
+    value v = need_number(ARG(0), "square");
+    if (is_exact(v)) {
+        int64_t x = need_exact(v, "square");
+        int64_t r;
+        if (!mul_ovf(x, x, &r))
+            return make_integer(r);
+    }
+    double d = num_to_double(v);
+    return make_flonum(d * d);
+}
+
+static value prim_make_list(value args)
+{
+    int k = need_index(ARG(0), "make-list");
+    value fill = CDR(args) != S_NIL ? CAR(CDR(args)) : S_FALSE;
+    value head = S_NIL;
+    for (int i = 0; i < k; i++)
+        head = cons(fill, head);
+    return head;
+}
+
+static value prim_list_set(value args)
+{
+    value l = ARG(0);
+    int k = need_index(ARG(1), "list-set!");
+    while (k-- > 0) {
+        if (!is_pair(l))
+            lisp_error("list-set!: index out of range");
+        l = CDR(l);
+    }
+    if (!is_pair(l))
+        lisp_error("list-set!: index out of range");
+    CAR(l) = ARG(2);
+    return S_VOID;
+}
+
+static value prim_vector_copy_bang(value args)
+{
+    value to = need_vector(ARG(0), "vector-copy!");
+    int at = need_index(ARG(1), "vector-copy!");
+    value from = need_vector(ARG(2), "vector-copy!");
+    value sv = nth_or_nil(args, 3), ev = nth_or_nil(args, 4);
+    int start = sv != S_NIL ? need_index(sv, "vector-copy!") : 0;
+    int end = ev != S_NIL ? need_index(ev, "vector-copy!") : (int)VEC_LEN(from);
+    if (start > end || (uint32_t)end > VEC_LEN(from) ||
+        (uint32_t)at + (uint32_t)(end - start) > VEC_LEN(to))
+        lisp_error("vector-copy!: index out of range");
+    if (end > start)
+        memmove(&VPAY(to)[1 + at], &VPAY(from)[1 + start],
+                (size_t)(end - start) * sizeof(value));
+    return S_VOID;
+}
+
+static value prim_string_copy_bang(value args)
+{
+    value to = need_string(ARG(0), "string-copy!");
+    int at = need_index(ARG(1), "string-copy!");
+    value from = need_string(ARG(2), "string-copy!");
+    value sv = nth_or_nil(args, 3), ev = nth_or_nil(args, 4);
+    int start = sv != S_NIL ? need_index(sv, "string-copy!") : 0;
+    int end = ev != S_NIL ? need_index(ev, "string-copy!") : (int)STR_LEN(from);
+    if (start > end || (uint32_t)end > STR_LEN(from) ||
+        (uint32_t)at + (uint32_t)(end - start) > STR_LEN(to))
+        lisp_error("string-copy!: index out of range");
+    if (end > start)
+        memmove(STR_BYTES(to) + at, STR_BYTES(from) + start,
+                (size_t)(end - start));
+    return S_VOID;
+}
+
+static value prim_bytevector_copy_bang(value args)
+{
+    value to = need_bytevector(ARG(0), "bytevector-copy!");
+    int at = need_index(ARG(1), "bytevector-copy!");
+    value from = need_bytevector(ARG(2), "bytevector-copy!");
+    value sv = nth_or_nil(args, 3), ev = nth_or_nil(args, 4);
+    int start = sv != S_NIL ? need_index(sv, "bytevector-copy!") : 0;
+    int end = ev != S_NIL ? need_index(ev, "bytevector-copy!") : (int)BV_LEN(from);
+    if (start > end || (uint32_t)end > BV_LEN(from) ||
+        (uint32_t)at + (uint32_t)(end - start) > BV_LEN(to))
+        lisp_error("bytevector-copy!: index out of range");
+    if (end > start)
+        memmove(BV_BYTES(to) + at, BV_BYTES(from) + start,
+                (size_t)(end - start));
+    return S_VOID;
+}
+
+static value prim_digit_value(value args)
+{
+    value c = ARG(0);
+    if (!IS_CHAR(c))
+        lisp_error("digit-value: expected a character");
+    int ch = CHAR_VAL(c);
+    if (ch >= '0' && ch <= '9')
+        return FIXNUM(ch - '0');
+    return S_FALSE;
+}
+
+static value prim_char_foldcase(value args)
+{
+    value c = ARG(0);
+    if (!IS_CHAR(c))
+        lisp_error("char-foldcase: expected a character");
+    return CHAR(tolower(CHAR_VAL(c)));
+}
+
+static value prim_string_foldcase(value args)
+{
+    value s = need_string(ARG(0), "string-foldcase");
+    value out = make_string(STR_BYTES(s), STR_LEN(s));
+    char *p = STR_BYTES(out);
+    for (uint32_t i = 0; i < STR_LEN(out); i++)
+        p[i] = (char)tolower((unsigned char)p[i]);
+    return out;
+}
+
+static value prim_floor_quotient(value args)
+{
+    int32_t a = need_i32(ARG(0), "floor-quotient");
+    int32_t b = need_i32(ARG(1), "floor-quotient");
+    if (b == 0)
+        lisp_error("floor-quotient: division by zero");
+    if (a == INT32_MIN && b == -1)
+        return make_integer(2147483648LL);
+    int32_t q = a / b;
+    if (a % b != 0 && ((a < 0) != (b < 0)))
+        q--;
+    return make_integer(q);
+}
+
+static value prim_floor_remainder(value args)
+{
+    int32_t a = need_i32(ARG(0), "floor-remainder");
+    int32_t b = need_i32(ARG(1), "floor-remainder");
+    if (b == 0)
+        lisp_error("floor-remainder: division by zero");
+    if (a == INT32_MIN && b == -1)
+        return make_integer(0);
+    int32_t r = a % b;
+    if (r != 0 && ((r < 0) != (b < 0)))
+        r += b;
+    return make_integer(r);
+}
+
+static value prim_floor_div(value args)
+{
+    int32_t a = need_i32(ARG(0), "floor/");
+    int32_t b = need_i32(ARG(1), "floor/");
+    if (b == 0)
+        lisp_error("floor/: division by zero");
+    if (a == INT32_MIN && b == -1)
+        return values2(make_integer(2147483648LL), make_integer(0));
+    int32_t q = a / b;
+    int32_t r = a % b;
+    if (r != 0 && ((r < 0) != (b < 0))) {
+        q--;
+        r += b;
+    }
+    return values2(make_integer(q), make_integer(r));
+}
+
+static value prim_truncate_div(value args)
+{
+    int32_t a = need_i32(ARG(0), "truncate/");
+    int32_t b = need_i32(ARG(1), "truncate/");
+    if (b == 0)
+        lisp_error("truncate/: division by zero");
+    if (a == INT32_MIN && b == -1)
+        return values2(make_integer(2147483648LL), make_integer(0));
+    return values2(make_integer(a / b), make_integer(a % b));
+}
+
+static value prim_exact_integer_sqrt(value args)
+{
+    int64_t n = need_exact(ARG(0), "exact-integer-sqrt");
+    if (n < 0)
+        lisp_error("exact-integer-sqrt: expected a non-negative integer");
+    int64_t s = (int64_t)sqrt((double)n);
+    while (s * s > n) s--;
+    while ((s + 1) * (s + 1) <= n) s++;
+    return values2(make_integer(s), make_integer(n - s * s));
+}
+
+static value prim_exp(value args)
+{
+    return make_flonum(exp(num_to_double(need_number(ARG(0), "exp"))));
+}
+
+static value prim_log(value args)
+{
+    double x = num_to_double(need_number(ARG(0), "log"));
+    if (CDR(args) != S_NIL)
+        return make_flonum(log(x) / log(num_to_double(need_number(CAR(CDR(args)), "log"))));
+    return make_flonum(log(x));
+}
+
+static value prim_sin(value args)
+{
+    return make_flonum(sin(num_to_double(need_number(ARG(0), "sin"))));
+}
+
+static value prim_cos(value args)
+{
+    return make_flonum(cos(num_to_double(need_number(ARG(0), "cos"))));
+}
+
+static value prim_tan(value args)
+{
+    return make_flonum(tan(num_to_double(need_number(ARG(0), "tan"))));
+}
+
+static value prim_asin(value args)
+{
+    return make_flonum(asin(num_to_double(need_number(ARG(0), "asin"))));
+}
+
+static value prim_acos(value args)
+{
+    return make_flonum(acos(num_to_double(need_number(ARG(0), "acos"))));
+}
+
+static value prim_atan(value args)
+{
+    double y = num_to_double(need_number(ARG(0), "atan"));
+    if (CDR(args) != S_NIL)
+        return make_flonum(atan2(y, num_to_double(need_number(CAR(CDR(args)), "atan"))));
+    return make_flonum(atan(y));
+}
+
+static value prim_nan_p(value args)
+{
+    value v = need_number(ARG(0), "nan?");
+    return (!is_exact(v) && isnan(num_to_double(v))) ? S_TRUE : S_FALSE;
+}
+
+static value prim_infinite_p(value args)
+{
+    value v = need_number(ARG(0), "infinite?");
+    return (!is_exact(v) && isinf(num_to_double(v))) ? S_TRUE : S_FALSE;
+}
+
+static value prim_finite_p(value args)
+{
+    value v = need_number(ARG(0), "finite?");
+    if (is_exact(v))
+        return S_TRUE;
+    return isfinite(num_to_double(v)) ? S_TRUE : S_FALSE;
+}
+
+static value prim_features(value args)
+{
+    (void)args;
+    value l = S_NIL;
+    l = cons(lisp_intern("ieee-float"), l);
+    l = cons(lisp_intern("r7rs"), l);
+    l = cons(lisp_intern("lisp8266"), l);
+#ifndef LISP_NATIVE
+    l = cons(lisp_intern("esp8266"), l);
+    l = cons(lisp_intern("freertos"), l);
+#endif
+    return l;
+}
+
+static value prim_interaction_environment(value args)
+{
+    (void)args;
+    return S_NIL; /* the global environment */
+}
+
+static value prim_environment(value args)
+{
+    (void)args;
+    return S_NIL;
+}
+
+static value prim_exit(value args)
+{
+    int code = 0;
+    if (args != S_NIL) {
+        value v = CAR(args);
+        if (IS_FIXNUM(v))
+            code = (int)FIXNUM_VAL(v);
+        else if (v == S_FALSE)
+            code = 1;
+    }
+    lisp_plat_exit(code);
+}
+
 static const LispPrim core_prims[] LISP_FLASH = {
     { "eq?", prim_eq, 2, 2 },
     { "eqv?", prim_eqv, 2, 2 },
@@ -1704,6 +2017,39 @@ static const LispPrim core_prims[] LISP_FLASH = {
     { "for-each", prim_for_each, 2, -1 },
     { "gensym", prim_gensym, 0, 0 },
     { "gc", prim_gc, 0, 0 },
+
+    { "square", prim_square, 1, 1 },
+    { "make-list", prim_make_list, 1, 2 },
+    { "list-set!", prim_list_set, 3, 3 },
+    { "vector-copy!", prim_vector_copy_bang, 3, 5 },
+    { "string-copy!", prim_string_copy_bang, 3, 5 },
+    { "bytevector-copy!", prim_bytevector_copy_bang, 3, 5 },
+    { "digit-value", prim_digit_value, 1, 1 },
+    { "char-foldcase", prim_char_foldcase, 1, 1 },
+    { "string-foldcase", prim_string_foldcase, 1, 1 },
+    { "floor-quotient", prim_floor_quotient, 2, 2 },
+    { "floor-remainder", prim_floor_remainder, 2, 2 },
+    { "floor/", prim_floor_div, 2, 2 },
+    { "truncate-quotient", prim_quotient, 2, 2 },
+    { "truncate-remainder", prim_remainder, 2, 2 },
+    { "truncate/", prim_truncate_div, 2, 2 },
+    { "exact-integer-sqrt", prim_exact_integer_sqrt, 1, 1 },
+    { "exp", prim_exp, 1, 1 },
+    { "log", prim_log, 1, 2 },
+    { "sin", prim_sin, 1, 1 },
+    { "cos", prim_cos, 1, 1 },
+    { "tan", prim_tan, 1, 1 },
+    { "asin", prim_asin, 1, 1 },
+    { "acos", prim_acos, 1, 1 },
+    { "atan", prim_atan, 1, 2 },
+    { "nan?", prim_nan_p, 1, 1 },
+    { "infinite?", prim_infinite_p, 1, 1 },
+    { "finite?", prim_finite_p, 1, 1 },
+    { "features", prim_features, 0, 0 },
+    { "interaction-environment", prim_interaction_environment, 0, 0 },
+    { "environment", prim_environment, 0, -1 },
+    { "exit", prim_exit, 0, 1 },
+    { "emergency-exit", prim_exit, 0, 1 },
 };
 
 void lisp_core_init(void)

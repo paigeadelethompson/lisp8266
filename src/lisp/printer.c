@@ -216,6 +216,9 @@ static void print_value(value v, value port, int display, int depth)
     case T_MACRO:
         put_cstr(port, "#<macro>");
         break;
+    case T_SYNTAX:
+        put_cstr(port, "#<syntax>");
+        break;
     case T_VALUES: {
         put_cstr(port, "#<values");
         uint32_t n = VALUES_COUNT(v);

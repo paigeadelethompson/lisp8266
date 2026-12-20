@@ -90,8 +90,10 @@ static void lisp_task(void *pv)
     esp_console_init(115200);
     esp_console_printf("\n");
     esp_console_printf("Lisp8266 - Scheme on ESP8266\n");
-    esp_console_printf("SDK %s | free heap %u\n", system_get_sdk_version(),
-           (unsigned)system_get_free_heap_size());
+    esp_console_printf("reset reason: %d | SDK %s | free heap %u\n",
+                       system_get_rst_info() ? (int)system_get_rst_info()->reason : -1,
+                       system_get_sdk_version(),
+                       (unsigned)system_get_free_heap_size());
 
     size_t heap_bytes = 0;
     void *heap = alloc_scheme_heap(&heap_bytes);
@@ -108,6 +110,7 @@ static void lisp_task(void *pv)
     lisp_core_init();
     lisp_eval_init();
     lisp_port_init();
+    esp_tasks_init();
 
     esp_events_init();
     esp_fs_init();
@@ -118,6 +121,7 @@ static void lisp_task(void *pv)
     hw_timer_init();
     hw_wifi_init();
     hw_net_init();
+    hw_tasks_init();
 
     boot_library();
     esp_repl();

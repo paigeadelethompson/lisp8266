@@ -8,20 +8,32 @@ implementation deviates from the standard.
 
 - Proper tail calls.
 - `lambda` with fixed, rest (`(lambda args ...)`) and dotted parameters.
-- Internal definitions at the start of a body (letrec* semantics).
+- Internal definitions at the start of a body (letrec* semantics); a
+  definition in expression context is an error.
 - Core forms: `quote`, `if`, `define`, `set!`, `begin`, `lambda`,
-  `define-macro`, `guard`, `delay`.
-- Derived forms: `let` (including named `let`), `let*`, `letrec`, `cond`
-  (including `=>`), `case`, `and`, `or`, `when`, `unless`, `do`, `quasiquote`.
-- Procedures: `apply`, `map`, `for-each`, `call/cc`, `dynamic-wind`, `values`,
-  `call-with-values`, `eval`, `load`, `force`, `make-promise`.
-- Errors: `error`, `raise`, `guard`, `error-object?`,
-  `error-object-message`, `error-object-irritants`.
+  `define-macro`, `define-syntax` + `syntax-rules`, `guard`, `delay`.
+- Derived forms: `let` (including named `let`), `let*`, `letrec`, `letrec*`,
+  `cond` (including `=>`), `case`, `and`, `or`, `when`, `unless`, `do`,
+  `quasiquote`, `cond-expand`, `include`, `let-values`, `let*-values`,
+  `define-values`, `case-lambda`, `define-record-type`, `parameterize`.
+- Procedures: `apply`, `map` (multi-list), `for-each`, `call/cc`,
+  `dynamic-wind`, `values`, `call-with-values`, `eval`, `load`, `force`,
+  `make-promise`, `make-parameter`.
+- Errors: `error`, `raise`, `guard`, `with-exception-handler`,
+  `error-object?`, `error-object-message`, `error-object-irritants`,
+  `read-error?`, `file-error?`.
+- Ports: textual and binary string/bytevector/file/console ports,
+  `read-string`, `read-u8`, `peek-u8`, `write-u8`, `read-bytevector`,
+  `write-bytevector`, `call-with-input-file`, `call-with-output-file`,
+  `with-input-from-file`, `with-output-to-file`, `port-open?`.
 - Data types: pairs and lists, symbols, booleans, characters, strings,
-  vectors, bytevectors, ports (console, file, string), exact integers
-  (fixnum + 32-bit integer objects), inexact flonums, procedures,
-  continuations, promises, error objects.
-- Macros via `define-macro` (non-hygienic, evaluated at expansion time).
+  vectors, bytevectors, ports, exact integers (fixnum + 32-bit integer
+  objects), inexact flonums, procedures, continuations, promises, error
+  objects, records (vector-backed).
+- Full procedure set of R7RS-small for these types, including the `floor/`
+  and `truncate/` families, `exact-integer-sqrt`, `exp`/`log`/trigonometry,
+  `nan?`/`finite?`/`infinite?`, `features`, `environment`,
+  `interaction-environment`, `exit`/`emergency-exit`.
 
 ## Deviations and limits
 
@@ -29,14 +41,21 @@ implementation deviates from the standard.
   integer objects; results beyond that become flonums.  `(/ 1 2)` is `0.5`,
   not `1/2`.
 - **`call/cc` is an escape continuation.**  It works for early exit and
-  `dynamic-wind`, but invoking a continuation after its dynamic extent has
-  ended is an error (full re-entrant continuations are on the roadmap).
+  `dynamic-wind` unwinding, but invoking a continuation after its dynamic
+  extent has ended raises an error.  Full re-entrant continuations require
+  replacing the recursive evaluator with an explicit-stack machine.
+- **`syntax-rules` is not hygienic.**  Pattern variables are substituted
+  correctly, but identifiers introduced by a template keep their meaning at
+  the use site (same limitation as `define-macro`).
 - **Strings are byte strings.**  `string-length`, `string-ref` and
   `string-set!` work on bytes, not Unicode code points.  UTF-8 text passes
   through unchanged.
-- **No `syntax-rules`** yet; use `define-macro`.
-- No complex numbers, no `case-lambda`, no `define-record-type`, no
-  `let-values`/`define-values` (use `call-with-values`).
+- `let-values` has `let*-values` scoping (each binding sees the previous
+  ones); `define-values` does not support a rest formal.
+- Records are tagged vectors: `record?`-style predicates work through the
+  generated predicate, but records are not a disjoint type.
+- No complex numbers, `case-lambda` supports fixed and rest formals only,
+  and there is no source-location/backtrace information on errors yet.
 - `eqv?` on procedures is identity; exactness is tracked but not preserved by
   all operations (overflowing exact arithmetic becomes inexact).
 - The reader does not support datum labels (`#1=`) or directive comments
@@ -51,14 +70,27 @@ failure raises a recoverable `out of memory` error when a handler is active.
 
 ## Macros
 
+Two macro systems are available:
+
 ```scheme
+;; non-hygienic, evaluated at expansion time
 (define-macro (unless c . body)
   `(if ,c #f (begin ,@body)))
 
-(define-macro (swap! a b)
-  `(let ((tmp ,a)) (set! ,a ,b) (set! ,b tmp)))
+;; R7RS syntax-rules (pattern matching with ellipsis, not hygienic)
+(define-syntax my-or
+  (syntax-rules ()
+    ((_) #f)
+    ((_ x) x)
+    ((_ x rest ...) (let ((t x)) (if t t (my-or rest ...))))))
 ```
 
-Macros receive their arguments unevaluated and return the form to expand.
-Expansion is repeated until the form stops changing (with a limit of 1000
-expansions).
+Macros receive their arguments unevaluated.  Expansion repeats until the
+form stops changing (limit: 1000 expansions).
+
+## Concurrency
+
+`spawn`, `task-yield`, `task-sleep`, `task-id` and `task-count` run Scheme
+code in additional FreeRTOS tasks serialized by a global interpreter lock
+(see `docs/hardware.md`).  This is preemptive-ish concurrency with a shared
+heap, not isolated threads: all tasks see the same global environment.

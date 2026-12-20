@@ -30,11 +30,34 @@ static value prim_heap_stats(value args)
 {
     (void)args;
     value l = S_NIL;
+    l = cons(make_integer((int64_t)uxTaskGetStackHighWaterMark(
+                              xTaskGetCurrentTaskHandle())), l);
     l = cons(make_integer((int64_t)system_get_free_heap_size()), l);
     l = cons(make_integer((int64_t)L.gc_count), l);
     l = cons(make_integer((int64_t)L.heap_words), l);
     l = cons(make_integer((int64_t)L.free_words), l);
     return l;
+}
+
+static value prim_wdt_feed(value args)
+{
+    (void)args;
+    system_soft_wdt_feed();
+    return S_VOID;
+}
+
+static value prim_wdt_stop(value args)
+{
+    (void)args;
+    system_soft_wdt_stop();
+    return S_VOID;
+}
+
+static value prim_wdt_restart(value args)
+{
+    (void)args;
+    system_soft_wdt_restart();
+    return S_VOID;
 }
 
 static value prim_reset(value args)
@@ -169,7 +192,23 @@ static value prim_delay_ms(value args)
     else lisp_error("delay: expected an integer number of milliseconds");
     if (ms < 0)
         lisp_error("delay: negative delay");
-    vTaskDelay((portTickType)((ms * configTICK_RATE_HZ) / 1000 + 1));
+    esp_tasks_sleep((int)ms);
+    return S_VOID;
+}
+
+static value prim_light_sleep(value args)
+{
+    int64_t us = 0;
+    value v = CAR(args);
+    if (IS_FIXNUM(v)) us = FIXNUM_VAL(v);
+    else if (IS_PTR(v) && VTYPE(v) == T_INTEGER) us = INT_VAL(v);
+    else lisp_error("light-sleep: expected microseconds");
+    if (us <= 0 || us > 0xFFFFFFF)
+        lisp_error("light-sleep: out of range");
+    wifi_fpm_open();
+    wifi_fpm_set_sleep_type(LIGHT_SLEEP_T);
+    wifi_fpm_do_sleep((uint32_t)us);
+    wifi_fpm_close();
     return S_VOID;
 }
 
@@ -205,6 +244,10 @@ static const LispPrim system_prims[] = {
     { "flash-id", prim_flash_id, 0, 0 },
     { "delay", prim_delay_ms, 1, 1 },
     { "delay-us", prim_delay_us, 1, 1 },
+    { "light-sleep", prim_light_sleep, 1, 1 },
+    { "watchdog-feed", prim_wdt_feed, 0, 0 },
+    { "watchdog-stop", prim_wdt_stop, 0, 0 },
+    { "watchdog-restart", prim_wdt_restart, 0, 0 },
 };
 
 void hw_system_init(void)

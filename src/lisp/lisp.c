@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdarg.h>
+#include <stdio.h>
 
 #include "lisp/lisp.h"
 
@@ -227,20 +228,66 @@ value make_integer(int64_t n)
 
 value make_error(value msg, value irritants)
 {
-    value e = lisp_alloc(T_ERROR, 3);
+    value e = lisp_alloc(T_ERROR, 4);
     ERR_MSG(e) = msg;
     ERR_IRR(e) = irritants;
     ERR_KIND(e) = lisp_intern("error");
+    ERR_LOC(e) = L.current_loc != 0 ? L.current_loc : S_FALSE;
     return e;
 }
 
 value make_error_kind(value msg, value irritants, value kind)
 {
-    value e = lisp_alloc(T_ERROR, 3);
+    value e = lisp_alloc(T_ERROR, 4);
     ERR_MSG(e) = msg;
     ERR_IRR(e) = irritants;
     ERR_KIND(e) = kind;
+    ERR_LOC(e) = L.current_loc != 0 ? L.current_loc : S_FALSE;
     return e;
+}
+
+value make_location(value file, int line, int col)
+{
+    value loc = lisp_alloc(T_LOC, 3);
+    LOC_FILE(loc) = file;
+    VPAY(loc)[1] = (value)line;
+    VPAY(loc)[2] = (value)col;
+    return loc;
+}
+
+/* ------------------------------------------------------------------ */
+/* Hygiene                                                             */
+/* ------------------------------------------------------------------ */
+
+value lisp_gensym(const char *prefix)
+{
+    char buf[40];
+    snprintf(buf, sizeof(buf), "%s%lu", prefix,
+             (unsigned long)L.gensym_counter++);
+    return lisp_intern(buf);
+}
+
+value make_alias(value target, value env)
+{
+    value a = lisp_alloc(T_ALIAS, 2);
+    ALIAS_TARGET(a) = target;
+    ALIAS_ENV(a) = env;
+    return a;
+}
+
+value lisp_resolve_id(value id)
+{
+    /* Follow alias chains (a template identifier may itself have come from
+     * another macro's expansion).  The limit guards against cycles. */
+    for (int i = 0; i < 16; i++) {
+        if (!IS_PTR(id) || VTYPE(id) != T_SYMBOL)
+            return id;
+        value g = SYM_GLOBAL(id);
+        if (!IS_PTR(g) || VTYPE(g) != T_ALIAS)
+            return id;
+        id = ALIAS_TARGET(g);
+    }
+    return id;
 }
 
 /* ------------------------------------------------------------------ */
@@ -329,6 +376,7 @@ void lisp_init(void *heap_mem, size_t heap_bytes)
     L.cur_in = S_NIL;
     L.cur_out = S_NIL;
     L.cur_err = S_NIL;
+    L.current_loc = S_FALSE;
     L.cont_value = S_UNDEF;
     L.eval_max_depth = LISP_MAX_DEPTH;
 

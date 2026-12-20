@@ -127,9 +127,7 @@ static int read_line(char *buf, int max, const char *prompt)
 
 static void print_error(value err)
 {
-    out_cstr("Error: ");
-    lisp_write(err, L.cur_out, 1);
-    port_write_char(L.cur_out, '\n');
+    lisp_print_error(err, L.cur_out);
 }
 
 /*
@@ -140,6 +138,7 @@ static int repl_eval(const char *text, int len)
 {
     esp_break_clear();
     value port = make_string_input_port(text, (size_t)len);
+    value fname = make_string_cstr("<repl>");
     int incomplete = 0;
 
     LispHandler h;
@@ -154,13 +153,15 @@ static int repl_eval(const char *text, int len)
 
     if (setjmp(h.jb) == 0) {
         for (;;) {
-            value form = lisp_read(port);
+            int line = 1, col = 0;
+            value form = lisp_read_located(port, &line, &col);
             if (form == S_EOF)
                 break;
             if (form == S_INCOMPLETE) {
                 incomplete = 1;
                 break;
             }
+            L.current_loc = make_location(fname, line, col + 1);
             value r = lisp_eval_global(form);
             if (r != S_VOID) {
                 lisp_write(r, L.cur_out, 0);

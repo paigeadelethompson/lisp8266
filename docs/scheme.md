@@ -44,9 +44,10 @@ implementation deviates from the standard.
   `dynamic-wind` unwinding, but invoking a continuation after its dynamic
   extent has ended raises an error.  Full re-entrant continuations require
   replacing the recursive evaluator with an explicit-stack machine.
-- **`syntax-rules` is not hygienic.**  Pattern variables are substituted
-  correctly, but identifiers introduced by a template keep their meaning at
-  the use site (same limitation as `define-macro`).
+- **`syntax-rules` is hygienic for introduced identifiers.**  Template
+  identifiers are renamed per expansion and resolve to their definition-site
+  meaning, so they neither capture nor are captured by use-site bindings.
+  Quoted data is not renamed.  `define-macro` remains non-hygienic.
 - **Strings are byte strings.**  `string-length`, `string-ref` and
   `string-set!` work on bytes, not Unicode code points.  UTF-8 text passes
   through unchanged.
@@ -54,8 +55,10 @@ implementation deviates from the standard.
   ones); `define-values` does not support a rest formal.
 - Records are tagged vectors: `record?`-style predicates work through the
   generated predicate, but records are not a disjoint type.
-- No complex numbers, `case-lambda` supports fixed and rest formals only,
-  and there is no source-location/backtrace information on errors yet.
+- No complex numbers, `case-lambda` supports fixed and rest formals only.
+  Errors carry the source location of the top-level form being evaluated
+  (`error-object-location`, an extension returning `(file line column)` or
+  `#f`), but not a full call backtrace yet.
 - `eqv?` on procedures is identity; exactness is tracked but not preserved by
   all operations (overflowing exact arithmetic becomes inexact).
 - The reader does not support datum labels (`#1=`) or directive comments
@@ -77,7 +80,7 @@ Two macro systems are available:
 (define-macro (unless c . body)
   `(if ,c #f (begin ,@body)))
 
-;; R7RS syntax-rules (pattern matching with ellipsis, not hygienic)
+;; R7RS syntax-rules (pattern matching with ellipsis, hygienic)
 (define-syntax my-or
   (syntax-rules ()
     ((_) #f)

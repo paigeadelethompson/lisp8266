@@ -476,7 +476,19 @@ static value read_datum(value port)
 
 value lisp_read(value port)
 {
+    return lisp_read_located(port, NULL, NULL);
+}
+
+value lisp_read_located(value port, int *line, int *col)
+{
     L.read_incomplete = 0;
+    int c = skip_ws(port);
+    if (line)
+        *line = (int)PORT_LINE(port);
+    if (col)
+        *col = (int)PORT_COL(port);
+    if (c < 0)
+        return S_EOF;
     value v = read_datum(port);
     if (v == S_INCOMPLETE)
         return S_INCOMPLETE;

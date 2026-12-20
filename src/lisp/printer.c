@@ -219,6 +219,18 @@ static void print_value(value v, value port, int display, int depth)
     case T_SYNTAX:
         put_cstr(port, "#<syntax>");
         break;
+    case T_ALIAS:
+        print_value(ALIAS_TARGET(v), port, display, depth + 1);
+        break;
+    case T_LOC:
+        put_cstr(port, "#<location ");
+        print_value(LOC_FILE(v), port, display, depth + 1);
+        {
+            char buf[32];
+            snprintf(buf, sizeof(buf), ":%d:%d>", LOC_LINE(v), LOC_COL(v));
+            put_cstr(port, buf);
+        }
+        break;
     case T_VALUES: {
         put_cstr(port, "#<values");
         uint32_t n = VALUES_COUNT(v);

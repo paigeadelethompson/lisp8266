@@ -74,9 +74,34 @@ void lisp_raise(value v)
         longjmp(h->jb, 1);
     }
     /* No handler: print and stop. */
-    lisp_write(v, L.cur_err, 1);
-    port_write_char(L.cur_err, '\n');
+    lisp_print_error(v, L.cur_err);
     lisp_plat_fatal();
+}
+
+void lisp_print_error(value err, value port)
+{
+    port_write_bytes(port, "Error: ", 7);
+    if (IS_PTR(err) && VTYPE(err) == T_ERROR)
+        lisp_write(ERR_MSG(err), port, 1);
+    else
+        lisp_write(err, port, 0);
+    port_write_char(port, '\n');
+
+    if (IS_PTR(err) && VTYPE(err) == T_ERROR) {
+        value loc = ERR_LOC(err);
+        if (IS_PTR(loc) && VTYPE(loc) == T_LOC) {
+            port_write_bytes(port, "  at ", 5);
+            value f = LOC_FILE(loc);
+            if (IS_PTR(f) && VTYPE(f) == T_STRING)
+                port_write_bytes(port, STR_BYTES(f), STR_LEN(f));
+            else
+                port_write_bytes(port, "<unknown>", 9);
+            char buf[32];
+            int n = snprintf(buf, sizeof(buf), ":%d:%d\n",
+                             LOC_LINE(loc), LOC_COL(loc));
+            port_write_bytes(port, buf, (size_t)n);
+        }
+    }
 }
 /* ------------------------------------------------------------------ */
 /* Environments                                                       */
@@ -104,6 +129,24 @@ static int env_find(value sym, value env, value *owner)
     return -1;
 }
 
+/* Resolve an identifier for macro/keyword lookup: aliases introduced by
+ * syntax-rules carry their definition environment. */
+static value resolve_binding(value sym)
+{
+    for (int i = 0; i < 16; i++) {
+        value g = SYM_GLOBAL(sym);
+        if (!IS_PTR(g) || VTYPE(g) != T_ALIAS)
+            return g;
+        value target = ALIAS_TARGET(g);
+        value owner;
+        int idx = env_find(target, ALIAS_ENV(g), &owner);
+        if (idx >= 0)
+            return ENV_VAL(owner, idx);
+        sym = target;
+    }
+    return S_UNBOUND;
+}
+
 static void sym_to_cbuf(value sym, char *buf, size_t n)
 {
     size_t len = SYM_NAME_LEN(sym);
@@ -116,16 +159,25 @@ static void sym_to_cbuf(value sym, char *buf, size_t n)
 value lisp_env_lookup(value sym, value env)
 {
     value owner;
-    int i = env_find(sym, env, &owner);
-    if (i >= 0)
-        return ENV_VAL(owner, i);
-    value g = SYM_GLOBAL(sym);
-    if (g == S_UNBOUND) {
-        char name[48];
-        sym_to_cbuf(sym, name, sizeof(name));
-        lisp_error("unbound variable: %s", name);
+    for (int i = 0; i < 16; i++) {
+        int idx = env_find(sym, env, &owner);
+        if (idx >= 0)
+            return ENV_VAL(owner, idx);
+        value g = SYM_GLOBAL(sym);
+        if (IS_PTR(g) && VTYPE(g) == T_ALIAS) {
+            /* definition-site meaning: continue in the alias's env */
+            sym = ALIAS_TARGET(g);
+            env = ALIAS_ENV(g);
+            continue;
+        }
+        if (g == S_UNBOUND) {
+            char name[48];
+            sym_to_cbuf(sym, name, sizeof(name));
+            lisp_error("unbound variable: %s", name);
+        }
+        return g;
     }
-    return g;
+    lisp_error("unbound variable (alias cycle)");
 }
 
 void lisp_env_define(value env, value sym, value val)
@@ -142,17 +194,27 @@ void lisp_env_define(value env, value sym, value val)
 void lisp_env_set(value sym, value val, value env)
 {
     value owner;
-    int i = env_find(sym, env, &owner);
-    if (i >= 0) {
-        ENV_VAL(owner, i) = val;
+    for (int i = 0; i < 16; i++) {
+        int idx = env_find(sym, env, &owner);
+        if (idx >= 0) {
+            ENV_VAL(owner, idx) = val;
+            return;
+        }
+        value g = SYM_GLOBAL(sym);
+        if (IS_PTR(g) && VTYPE(g) == T_ALIAS) {
+            sym = ALIAS_TARGET(g);
+            env = ALIAS_ENV(g);
+            continue;
+        }
+        if (g == S_UNBOUND) {
+            char name[48];
+            sym_to_cbuf(sym, name, sizeof(name));
+            lisp_error("set!: unbound variable: %s", name);
+        }
+        SYM_GLOBAL(sym) = val;
         return;
     }
-    if (SYM_GLOBAL(sym) == S_UNBOUND) {
-        char name[48];
-        sym_to_cbuf(sym, name, sizeof(name));
-        lisp_error("set!: unbound variable: %s", name);
-    }
-    SYM_GLOBAL(sym) = val;
+    lisp_error("set!: unbound variable (alias cycle)");
 }
 
 /* ------------------------------------------------------------------ */
@@ -195,9 +257,27 @@ static value append2(value a, value b)
 
 static value gensym(void)
 {
-    char buf[24];
-    snprintf(buf, sizeof(buf), "%%g%lu", (unsigned long)L.gensym_counter++);
-    return lisp_intern(buf);
+    return lisp_gensym("%g");
+}
+
+/* Quoted data is data, not code: hygiene aliases denote their original
+ * identifier.  Rewrites in place (the datum is program-owned structure). */
+static value strip_aliases(value v)
+{
+    if (IS_PTR(v) && VTYPE(v) == T_SYMBOL) {
+        value g = SYM_GLOBAL(v);
+        return (IS_PTR(g) && VTYPE(g) == T_ALIAS) ? lisp_resolve_id(v) : v;
+    }
+    if (is_pair(v)) {
+        SET_CAR(v, strip_aliases(CAR(v)));
+        SET_CDR(v, strip_aliases(CDR(v)));
+        return v;
+    }
+    if (IS_PTR(v) && VTYPE(v) == T_VECTOR) {
+        for (uint32_t i = 0; i < VEC_LEN(v); i++)
+            VEC_SET(v, i, strip_aliases(VEC_REF(v, i)));
+    }
+    return v;
 }
 
 /* ------------------------------------------------------------------ */
@@ -289,13 +369,13 @@ static value expand_cond(value expr)
         return cons(S_BEGIN, S_NIL);
     value clause = CAR(clauses);
     value rest = expand_cond(cons(S_COND, CDR(clauses)));
-    if (CAR(clause) == S_ELSE)
+    if (lisp_resolve_id(CAR(clause)) == S_ELSE)
         return cons(S_BEGIN, CDR(clause));
     value test = CAR(clause);
     value body = CDR(clause);
     if (body == S_NIL)
         return list3(S_OR, test, rest);
-    if (CAR(body) == S_ARROW) {
+    if (lisp_resolve_id(CAR(body)) == S_ARROW) {
         value tmp = gensym();
         value f = CAR(CDR(body));
         return list3(S_LET, list1(list2(tmp, test)),
@@ -315,7 +395,7 @@ static value expand_case(value expr)
         value datums = CAR(clause);
         value body = CDR(clause);
         value nc;
-        if (datums == S_ELSE)
+        if (lisp_resolve_id(datums) == S_ELSE)
             nc = cons(S_ELSE, body);
         else
             nc = cons(list3(lisp_intern("memv"), tmp,
@@ -396,17 +476,17 @@ static value expand_quasiquote(value x, int depth)
 {
     if (is_pair(x)) {
         value h = CAR(x);
-        if (h == S_UNQUOTE) {
+        if (lisp_resolve_id(h) == S_UNQUOTE) {
             if (depth == 1)
                 return CAR(CDR(x));
             return list3(lisp_intern("list"), list2(S_QUOTE, S_UNQUOTE),
                          expand_quasiquote(CAR(CDR(x)), depth - 1));
         }
-        if (h == S_QQ) {
+        if (lisp_resolve_id(h) == S_QQ) {
             return list3(lisp_intern("list"), list2(S_QUOTE, S_QQ),
                          expand_quasiquote(CAR(CDR(x)), depth + 1));
         }
-        if (is_pair(h) && CAR(h) == S_UNQUOTE_SPLICING) {
+        if (is_pair(h) && lisp_resolve_id(CAR(h)) == S_UNQUOTE_SPLICING) {
             if (depth == 1) {
                 return list3(lisp_intern("append"), CAR(CDR(h)),
                              expand_quasiquote(CDR(x), depth));
@@ -472,25 +552,26 @@ static value expand_once(value expr)
     if (!IS_PTR(head) || VTYPE(head) != T_SYMBOL)
         return expr;
 
-    value g = SYM_GLOBAL(head);
+    value g = resolve_binding(head);
     if (IS_PTR(g) && VTYPE(g) == T_MACRO)
         return lisp_apply(MACRO_CLOSURE(g), CDR(expr));
     if (IS_PTR(g) && VTYPE(g) == T_SYNTAX)
         return lisp_syntax_expand(g, expr);
 
-    if (head == S_LET) return expand_let(expr);
-    if (head == S_LETSTAR) return expand_letstar(expr);
-    if (head == S_LETREC) return expand_letrec(expr);
-    if (head == S_LETRECSTAR) return expand_letrec(expr);
-    if (head == S_COND) return expand_cond(expr);
-    if (head == S_CASE) return expand_case(expr);
-    if (head == S_AND) return expand_and(expr);
-    if (head == S_OR) return expand_or(expr);
-    if (head == S_WHEN) return expand_when(expr);
-    if (head == S_UNLESS) return expand_unless(expr);
-    if (head == S_DO) return expand_do(expr);
-    if (head == S_QQ) return expand_quasiquote(CAR(CDR(expr)), 1);
-    if (head == lisp_intern("include")) return expand_include(expr);
+    value kw = lisp_resolve_id(head);
+    if (kw == S_LET) return expand_let(expr);
+    if (kw == S_LETSTAR) return expand_letstar(expr);
+    if (kw == S_LETREC) return expand_letrec(expr);
+    if (kw == S_LETRECSTAR) return expand_letrec(expr);
+    if (kw == S_COND) return expand_cond(expr);
+    if (kw == S_CASE) return expand_case(expr);
+    if (kw == S_AND) return expand_and(expr);
+    if (kw == S_OR) return expand_or(expr);
+    if (kw == S_WHEN) return expand_when(expr);
+    if (kw == S_UNLESS) return expand_unless(expr);
+    if (kw == S_DO) return expand_do(expr);
+    if (kw == S_QQ) return expand_quasiquote(CAR(CDR(expr)), 1);
+    if (kw == lisp_intern("include")) return expand_include(expr);
     return expr;
 }
 
@@ -500,10 +581,11 @@ static value expand_once(value expr)
 
 static value make_closure(value params, value body, value env)
 {
-    value c = lisp_alloc(T_CLOSURE, 3);
+    value c = lisp_alloc(T_CLOSURE, 4);
     CLO_PARAMS(c) = params;
     CLO_BODY(c) = body;
     CLO_ENV(c) = env;
+    CLO_LOC(c) = L.current_loc;
     return c;
 }
 
@@ -719,11 +801,12 @@ value lisp_eval(value expr, value env)
 
             value head = CAR(expr);
             if (IS_PTR(head) && VTYPE(head) == T_SYMBOL) {
-                if (head == S_QUOTE) {
-                    result = CAR(CDR(expr));
+                value kw = lisp_resolve_id(head);
+                if (kw == S_QUOTE) {
+                    result = strip_aliases(CAR(CDR(expr)));
                     goto done;
                 }
-                if (head == S_IF) {
+                if (kw == S_IF) {
                     value test = lisp_eval(CAR(CDR(expr)), env);
                     if (TRUTHY(test)) {
                         expr = CAR(CDR(CDR(expr)));
@@ -733,22 +816,22 @@ value lisp_eval(value expr, value env)
                     }
                     continue;
                 }
-                if (head == S_LAMBDA) {
+                if (kw == S_LAMBDA) {
                     result = make_closure(CAR(CDR(expr)), CDR(CDR(expr)), env);
                     goto done;
                 }
-                if (head == S_DEFINE) {
+                if (kw == S_DEFINE) {
                     result = eval_define(expr, env);
                     goto done;
                 }
-                if (head == S_SET) {
+                if (kw == S_SET) {
                     value name = CAR(CDR(expr));
                     value v = lisp_eval(CAR(CDR(CDR(expr))), env);
                     lisp_env_set(name, v, env);
                     result = S_VOID;
                     goto done;
                 }
-                if (head == S_BEGIN) {
+                if (kw == S_BEGIN) {
                     value body = CDR(expr);
                     if (body == S_NIL) {
                         result = S_VOID;
@@ -761,7 +844,8 @@ value lisp_eval(value expr, value env)
                     expr = CAR(body);
                     continue;
                 }
-                if (head == S_DEFINE_MACRO) {                    value target = CAR(CDR(expr));
+                if (kw == S_DEFINE_MACRO) {
+                    value target = CAR(CDR(expr));
                     value clo;
                     if (is_pair(target))
                         clo = make_closure(CDR(target), CDR(CDR(expr)), env);
@@ -775,18 +859,18 @@ value lisp_eval(value expr, value env)
                     result = S_VOID;
                     goto done;
                 }
-                if (head == S_DEFINE_SYNTAX) {
+                if (kw == S_DEFINE_SYNTAX) {
                     value name = CAR(CDR(expr));
-                    value sx = lisp_make_syntax(CAR(CDR(CDR(expr))));
+                    value sx = lisp_make_syntax(CAR(CDR(CDR(expr))), env);
                     lisp_env_define(env, name, sx);
                     result = S_VOID;
                     goto done;
                 }
-                if (head == S_GUARD) {
+                if (kw == S_GUARD) {
                     result = lisp_eval_guard(expr, env);
                     goto done;
                 }
-                if (head == S_DELAY) {
+                if (kw == S_DELAY) {
                     result = make_promise(CAR(CDR(expr)), env);
                     goto done;
                 }
@@ -1006,13 +1090,16 @@ value lisp_load_file(const char *path)
     if (fd < 0)
         lisp_error("load: cannot open %s", path);
     value port = make_port(PORT_FILE_IN, fd);
+    value fname = make_string_cstr(path);
     value result = S_VOID;
     for (;;) {
-        value form = lisp_read(port);
+        int line = 1, col = 1;
+        value form = lisp_read_located(port, &line, &col);
         if (form == S_EOF)
             break;
         if (form == S_INCOMPLETE)
             lisp_error("load: unexpected end of file in %s", path);
+        L.current_loc = make_location(fname, line, col + 1);
         result = lisp_eval(form, S_NIL);
     }
     port_close(port);
@@ -1038,11 +1125,13 @@ value lisp_load_string(const char *src)
     value port = make_string_input_port(src, strlen(src));
     value result = S_VOID;
     for (;;) {
-        value form = lisp_read(port);
+        int line = 1, col = 1;
+        value form = lisp_read_located(port, &line, &col);
         if (form == S_EOF)
             break;
         if (form == S_INCOMPLETE)
             lisp_error("unexpected end of input");
+        L.current_loc = make_location(S_FALSE, line, col + 1);
         result = lisp_eval(form, S_NIL);
     }
     return result;
@@ -1080,6 +1169,18 @@ static value prim_error_object_irritants(value args)
     if (!IS_PTR(v) || VTYPE(v) != T_ERROR)
         lisp_error("error-object-irritants: expected an error object");
     return ERR_IRR(v);
+}
+
+/* Extension: (error-object-location e) => (file line column) or #f. */
+static value prim_error_object_location(value args)
+{
+    value v = CAR(args);
+    if (!IS_PTR(v) || VTYPE(v) != T_ERROR)
+        lisp_error("error-object-location: expected an error object");
+    value loc = ERR_LOC(v);
+    if (!IS_PTR(loc) || VTYPE(loc) != T_LOC)
+        return S_FALSE;
+    return list3(LOC_FILE(loc), FIXNUM(LOC_LINE(loc)), FIXNUM(LOC_COL(loc)));
 }
 
 static value error_kind_p(value args, const char *kind)
@@ -1144,6 +1245,7 @@ static const LispPrim eval_prims[] LISP_FLASH = {
     { "error-object?", prim_error_object_p, 1, 1 },
     { "error-object-message", prim_error_object_message, 1, 1 },
     { "error-object-irritants", prim_error_object_irritants, 1, 1 },
+    { "error-object-location", prim_error_object_location, 1, 1 },
     { "read-error?", prim_read_error_p, 1, 1 },
     { "file-error?", prim_file_error_p, 1, 1 },
     { "force", prim_force, 1, 1 },

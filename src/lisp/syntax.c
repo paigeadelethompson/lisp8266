@@ -7,12 +7,21 @@
  * one level per ellipsis, in parallel for every variable in the repeated
  * subtemplate.
  *
- * Hygiene is not implemented: identifiers introduced by a template keep
- * their usual meaning at the use site.
+ * Hygiene: every identifier introduced by a template is renamed to a fresh
+ * interned symbol whose global cell holds an alias object (target identifier,
+ * macro definition environment).  Binding forms in the expansion bind the
+ * fresh symbol normally, while free occurrences resolve through the alias to
+ * the definition-site binding.  Quoted data is not renamed.
  */
 #include <string.h>
 
 #include "lisp/lisp.h"
+
+typedef struct {
+    value map;  /* alist of (original . alias) for this expansion */
+    value env;  /* definition environment */
+    int rename; /* 0 while inside a quoted datum */
+} RenameCtx;
 
 static int is_pair(value v)
 {
@@ -173,12 +182,9 @@ static int match_inner(value pat, value form, value lits, value *binds)
             return 1;
         }
         if (memq_local(pat, lits)) {
-            if (form == pat) {
-                return 1;
-            }
-            return 0;
-        }
-        value existing = bind_ref(*binds, pat);
+            /* a literal matches by identity after hygiene resolution */
+            return lisp_resolve_id(form) == lisp_resolve_id(pat) ? 1 : 0;
+        }        value existing = bind_ref(*binds, pat);
         if (existing != S_FALSE) {
             /* repeated variable: compare the matched forms */
             if (binding_depth(existing) != 0)
@@ -235,7 +241,7 @@ static int match_top(value pat, value form, value lits, value *binds)
 /* Template expansion                                                  */
 /* ------------------------------------------------------------------ */
 
-static value expand_template(value tmpl, value binds);
+static value expand_template(value tmpl, value binds, RenameCtx *ctx);
 
 static void collect_deep_vars(value tmpl, value binds, value *acc)
 {
@@ -272,7 +278,7 @@ static value tree_ref(value tree, int i)
     return CAR(tree);
 }
 
-static value expand_repetition(value sub, value binds)
+static value expand_repetition(value sub, value binds, RenameCtx *ctx)
 {
     value vars = S_NIL;
     collect_deep_vars(sub, binds, &vars);
@@ -297,7 +303,7 @@ static value expand_repetition(value sub, value binds)
             nb = cons(make_binding(CAR(v), binding_depth(b) - 1,
                                    tree_ref(binding_tree(b), i)), nb);
         }
-        value item = expand_template(sub, nb);
+        value item = expand_template(sub, nb, ctx);
         value cell = cons(item, S_NIL);
         if (tail == S_NIL) out = cell; else SET_CDR(tail, cell);
         tail = cell;
@@ -305,20 +311,36 @@ static value expand_repetition(value sub, value binds)
     return out;
 }
 
-static value expand_template(value tmpl, value binds)
+/* Rename an identifier introduced by the template: one fresh alias per
+ * expansion, remembering the macro definition environment. */
+static value rename_identifier(value sym, RenameCtx *ctx)
+{
+    if (!ctx->rename)
+        return sym;
+    for (value m = ctx->map; m != S_NIL; m = CDR(m)) {
+        if (CAR(CAR(m)) == sym)
+            return CDR(CAR(m));
+    }
+    value alias = lisp_gensym("%h");
+    SYM_GLOBAL(alias) = make_alias(sym, ctx->env);
+    ctx->map = cons(cons(sym, alias), ctx->map);
+    return alias;
+}
+
+static value expand_template(value tmpl, value binds, RenameCtx *ctx)
 {
     if (IS_PTR(tmpl) && VTYPE(tmpl) == T_SYMBOL) {
         value b = bind_ref(binds, tmpl);
         if (b == S_FALSE)
-            return tmpl;
+            return rename_identifier(tmpl, ctx);
         if (binding_depth(b) != 0)
             lisp_error("syntax-rules: too few ellipses in template");
         return binding_tree(b);
     }
     if (is_pair(tmpl)) {
         if (is_pair(CDR(tmpl)) && CAR(CDR(tmpl)) == ellipsis_sym()) {
-            value repeated = expand_repetition(CAR(tmpl), binds);
-            value rest = expand_template(CDR(CDR(tmpl)), binds);
+            value repeated = expand_repetition(CAR(tmpl), binds, ctx);
+            value rest = expand_template(CDR(CDR(tmpl)), binds, ctx);
             if (repeated == S_NIL)
                 return rest;
             value tail = repeated;
@@ -327,15 +349,22 @@ static value expand_template(value tmpl, value binds)
             SET_CDR(tail, rest);
             return repeated;
         }
-        value a = expand_template(CAR(tmpl), binds);
-        value d = expand_template(CDR(tmpl), binds);
+        /* Quoted data is not code: pattern variables are still substituted,
+         * but introduced identifiers keep their names. */
+        int quoted = ctx->rename && lisp_resolve_id(CAR(tmpl)) == S_QUOTE;
+        if (quoted)
+            ctx->rename = 0;
+        value a = expand_template(CAR(tmpl), binds, ctx);
+        value d = expand_template(CDR(tmpl), binds, ctx);
+        if (quoted)
+            ctx->rename = 1;
         return cons(a, d);
     }
     if (IS_PTR(tmpl) && VTYPE(tmpl) == T_VECTOR) {
         value lst = S_NIL;
         for (uint32_t i = VEC_LEN(tmpl); i > 0; i--)
             lst = cons(VEC_REF(tmpl, i - 1), lst);
-        value expanded = expand_template(lst, binds);
+        value expanded = expand_template(lst, binds, ctx);
         int n = 0;
         for (value l = expanded; l != S_NIL; l = CDR(l))
             n++;
@@ -352,17 +381,18 @@ static value expand_template(value tmpl, value binds)
 /* Public API                                                          */
 /* ------------------------------------------------------------------ */
 
-value lisp_make_syntax(value spec)
+value lisp_make_syntax(value spec, value env)
 {
-    if (!is_pair(spec) || CAR(spec) != lisp_intern("syntax-rules"))
+    if (!is_pair(spec) || lisp_resolve_id(CAR(spec)) != lisp_intern("syntax-rules"))
         lisp_error("define-syntax: expected (syntax-rules ...)");
     value literals = CAR(CDR(spec));
     value rules = CDR(CDR(spec));
     if (lisp_list_length(literals) < 0)
         lisp_error("syntax-rules: bad literals list");
-    value s = lisp_alloc(T_SYNTAX, 2);
+    value s = lisp_alloc(T_SYNTAX, 3);
     VPAY(s)[0] = literals;
     VPAY(s)[1] = rules;
+    VPAY(s)[2] = env;
     return s;
 }
 
@@ -375,8 +405,13 @@ value lisp_syntax_expand(value sx, value form)
         if (!is_pair(rule) || !is_pair(CDR(rule)))
             lisp_error("syntax-rules: malformed rule");
         value binds = S_NIL;
-        if (match_top(CAR(rule), form, literals, &binds))
-            return expand_template(CAR(CDR(rule)), binds);
+        if (match_top(CAR(rule), form, literals, &binds)) {
+            RenameCtx ctx;
+            ctx.map = S_NIL;
+            ctx.env = VPAY(sx)[2];
+            ctx.rename = 1;
+            return expand_template(CAR(CDR(rule)), binds, &ctx);
+        }
     }
     lisp_error("syntax-rules: no matching pattern");
 }

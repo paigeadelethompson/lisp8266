@@ -31,7 +31,7 @@ static value need_bytevector(value v, const char *who)
 
 value make_port(int kind, int fd)
 {
-    value p = lisp_alloc(T_PORT, 7);
+    value p = lisp_alloc(T_PORT, 9);
     PORT_KIND(p) = (value)kind;
     PORT_FD(p) = (value)fd;
     PORT_BUF(p) = S_NIL;
@@ -39,6 +39,8 @@ value make_port(int kind, int fd)
     PORT_POS(p) = 0;
     PORT_PEEK(p) = (value)PORT_NO_PEEK;
     PORT_OPEN(p) = S_TRUE;
+    PORT_LINE(p) = 1;
+    PORT_COL(p) = 0;
     return p;
 }
 
@@ -78,12 +80,23 @@ static int port_raw_read(value p)
 
 int port_read_char(value p)
 {
+    int c;
     if (PORT_PEEK(p) != (value)PORT_NO_PEEK) {
-        int c = (int)PORT_PEEK(p);
+        c = (int)PORT_PEEK(p);
         PORT_PEEK(p) = (value)PORT_NO_PEEK;
-        return c;
+    } else {
+        c = port_raw_read(p);
     }
-    return port_raw_read(p);
+    /* Track the source position of input ports for error locations. */
+    if (c >= 0) {
+        if (c == '\n') {
+            PORT_LINE(p)++;
+            PORT_COL(p) = 0;
+        } else {
+            PORT_COL(p)++;
+        }
+    }
+    return c;
 }
 
 int port_peek_char(value p)

@@ -97,6 +97,7 @@ static void gc_trace(value v)
         gc_mark(field(v, 0));
         gc_mark(field(v, 1));
         gc_mark(field(v, 2));
+        gc_mark(field(v, 3));
         break;
     case T_ENV: {
         uint32_t pw = payload_words(v);
@@ -116,6 +117,7 @@ static void gc_trace(value v)
         gc_mark(field(v, 0));
         gc_mark(field(v, 1));
         gc_mark(field(v, 2));
+        gc_mark(field(v, 3));
         break;
     case T_PROMISE:
         gc_mark(field(v, 0));
@@ -132,6 +134,14 @@ static void gc_trace(value v)
     case T_SYNTAX:
         gc_mark(field(v, 0));
         gc_mark(field(v, 1));
+        gc_mark(field(v, 2));
+        break;
+    case T_ALIAS:
+        gc_mark(field(v, 0));
+        gc_mark(field(v, 1));
+        break;
+    case T_LOC:
+        gc_mark(field(v, 0));
         break;
     case T_VALUES: {
         uint32_t pw = payload_words(v);

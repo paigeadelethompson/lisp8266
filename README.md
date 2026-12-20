@@ -112,7 +112,7 @@ An R7RS-small-style Scheme with proper tail calls, closures, the
 values, promises, records, parameter objects, string/bytevector/file/console
 ports, and exact/inexact numbers. See
 [docs/scheme.md](docs/scheme.md) for the supported subset and the known
-deviations (no bignums/rationals, byte strings, non-hygienic macros).
+deviations (no bignums/rationals, byte strings).
 
 ## Hardware API
 
@@ -195,6 +195,5 @@ Implemented but not yet validated on hardware: GPIO/interrupts, ADC, PWM,
 Wi-Fi station/AP/scan, TCP/UDP sockets, DNS, watchdog primitives, light
 sleep.
 
-Not implemented yet: full re-entrant continuations, hygienic macros, source
-locations/backtraces, TLS, HTTP, mDNS, OTA updates, ESP-NOW, SmartConfig,
-SD card support.
+Not implemented yet: full re-entrant continuations, backtraces on errors,
+TLS, HTTP, mDNS, OTA updates, ESP-NOW, SmartConfig, SD card support.

@@ -84,6 +84,8 @@ enum {
     T_MACRO,
     T_VALUES,
     T_SYNTAX,
+    T_ALIAS,
+    T_LOC,
     T_MAX
 };
 
@@ -122,6 +124,7 @@ enum {
 #define CLO_PARAMS(v) VPAY(v)[0]
 #define CLO_BODY(v)   VPAY(v)[1]
 #define CLO_ENV(v)    VPAY(v)[2]
+#define CLO_LOC(v)    VPAY(v)[3]
 
 #define PRIM_DEF(v) ((const LispPrim *)(uintptr_t)VPAY(v)[0])
 
@@ -137,12 +140,20 @@ enum {
 #define PORT_POS(v)  VPAY(v)[4]
 #define PORT_PEEK(v) VPAY(v)[5]
 #define PORT_OPEN(v) VPAY(v)[6]
+#define PORT_LINE(v) VPAY(v)[7]
+#define PORT_COL(v)  VPAY(v)[8]
 
 #define INT_VAL(v) ((int32_t)VPAY(v)[0])
 
 #define ERR_MSG(v) VPAY(v)[0]
 #define ERR_IRR(v) VPAY(v)[1]
 #define ERR_KIND(v) VPAY(v)[2]
+#define ERR_LOC(v) VPAY(v)[3]
+
+/* Source locations: (file line column), file #f when unknown. */
+#define LOC_FILE(v) VPAY(v)[0]
+#define LOC_LINE(v) ((int)VPAY(v)[1])
+#define LOC_COL(v)  ((int)VPAY(v)[2])
 
 #define PROM_EXPR(v) VPAY(v)[0]
 #define PROM_ENV(v)  VPAY(v)[1]
@@ -155,6 +166,12 @@ enum {
 #define CONT_JB(v)      ((jmp_buf *)(void *)&VPAY(v)[3])
 
 #define MACRO_CLOSURE(v) VPAY(v)[0]
+
+/* Hygiene aliases: an identifier introduced by a syntax-rules template.  It is
+ * a fresh symbol whose global cell holds an alias object pointing at the
+ * original identifier and the macro definition environment. */
+#define ALIAS_TARGET(v) VPAY(v)[0]
+#define ALIAS_ENV(v)    VPAY(v)[1]
 
 #define VALUES_COUNT(v) ((uint32_t)VPAY(v)[0])
 #define VALUES_REF(v, i) VPAY(v)[1 + (i)]
@@ -220,6 +237,7 @@ typedef struct Lisp {
     value cur_in;
     value cur_out;
     value cur_err;
+    value current_loc;           /* location of the form being evaluated */
     value *mark_stack;
     uint32_t mark_top;
     uint32_t mark_cap;
@@ -309,6 +327,7 @@ value make_error_kind(value msg, value irritants, value kind);
 value make_port(int kind, int fd);
 value make_string_input_port(const char *s, size_t len);
 value make_string_output_port(void);
+value make_location(value file, int line, int col);
 
 int lisp_list_length(value list);
 value lisp_arg(value args, int i);
@@ -318,11 +337,15 @@ void lisp_read_error(const char *fmt, ...) __attribute__((noreturn, format(print
 void lisp_file_error(const char *fmt, ...) __attribute__((noreturn, format(printf, 1, 2)));
 void lisp_raise(value v) __attribute__((noreturn));
 
+/* Pretty-print an error object (message, source location, backtrace). */
+void lisp_print_error(value err, value port);
+
 void lisp_define_prim(const LispPrim *def);
 void lisp_define_prims(const LispPrim *defs, size_t n);
 void lisp_define_const(const char *name, value v);
 
 value lisp_read(value port);
+value lisp_read_located(value port, int *line, int *col);
 value lisp_read_string(const char *s);
 void lisp_write(value v, value port, int display);
 
@@ -347,8 +370,14 @@ void port_write_bytes(value p, const void *bytes, size_t n);
 void port_flush(value p);
 int port_close(value p);
 
-value lisp_make_syntax(value spec);
+value lisp_make_syntax(value spec, value env);
 value lisp_syntax_expand(value sx, value form);
+
+/* Hygiene helpers: fresh interned identifier, alias object, and identifier
+ * resolution (returns the original symbol for an alias). */
+value lisp_gensym(const char *prefix);
+value make_alias(value target, value env);
+value lisp_resolve_id(value id);
 
 /* Boot library (embedded Scheme source). */
 extern const char lisp_boot_scm[];

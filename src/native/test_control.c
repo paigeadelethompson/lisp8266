@@ -1,6 +1,8 @@
 /*
  * test_control.c - special forms, tail calls, continuations, errors, values.
  */
+#include <string.h>
+
 #include "lisp/lisp.h"
 #include "tests.h"
 #include "test_util.h"
@@ -128,4 +130,65 @@ void test_control(void)
     test_check_expr("(begin (define-syntax nested"
                     "  (syntax-rules () ((_ (a b) ...) (list (cons a b) ...))))"
                     " (nested (1 2) (3 4)))", "((1 . 2) (3 . 4))");
+
+    /* hygiene: introduced bindings do not capture use-site identifiers */
+    test_check_expr("(begin (define-syntax hy-or"
+                    "  (syntax-rules () ((_) #f) ((_ x) x)"
+                    "    ((_ x r ...) (let ((t x)) (if t t (hy-or r ...))))))"
+                    " (let ((t 5)) (hy-or #f t)))", "5");
+    test_check_expr("(begin (define-syntax hy-swap"
+                    "  (syntax-rules () ((_ a b) (let ((tmp a)) (set! a b) (set! b tmp)))))"
+                    " (let ((tmp 1) (b 2)) (hy-swap tmp b) (list tmp b)))", "(2 1)");
+    /* free identifiers keep their definition-site meaning */
+    test_check_expr("(begin (define-syntax hy-free"
+                    "  (syntax-rules () ((_) (list 1 2))))"
+                    " (let ((list vector)) (hy-free)))", "(1 2)");
+    /* a macro introduced by a template still resolves to its macro binding */
+    test_check_expr("(begin (define-syntax hy-m2 (syntax-rules () ((_) 42)))"
+                    " (define-syntax hy-m1 (syntax-rules () ((_) (hy-m2))))"
+                    " (hy-m1))", "42");
+    /* keywords introduced by a template stay keywords */
+    test_check_expr("(begin (define-syntax hy-cond"
+                    "  (syntax-rules () ((_ x) (cond (x 1) (else 2)))))"
+                    " (hy-cond #f))", "2");
+    /* quoted data is not renamed */
+    test_check_expr("(begin (define-syntax hy-quote"
+                    "  (syntax-rules () ((_) 'foo)))"
+                    " (eq? (hy-quote) 'foo))", "#t");
+    test_check_expr("(begin (define-syntax hy-qq"
+                    "  (syntax-rules () ((_ x) `(a ,x))))"
+                    " (equal? (hy-qq 1) '(a 1)))", "#t");
+    /* macro-introduced top-level definitions stay hidden */
+    test_check_expr("(begin (define x 1)"
+                    " (define-syntax hy-def (syntax-rules () ((_ v) (define x v))))"
+                    " (hy-def 2) x)", "1");
+    /* ... but are visible to the rest of the same expansion */
+    test_check_expr("(begin (define-syntax hy-helper"
+                    "  (syntax-rules () ((_ v) (begin (define h v) h))))"
+                    " (hy-helper 7))", "7");
+
+    /* source locations are attached to error objects */
+    test_check_expr("(guard (e (#t (error-object-location e))) (error \"boom\"))",
+                    "(#f 1 1)");
+    test_check_expr("(guard (e (#t (car (cdr (error-object-location e)))))"
+                    " (car '()))", "1");
+    test_check_expr("(guard (e (#t (error-object-location e))) (error \"boom\"))",
+                    "(#f 1 1)");
+    {
+        value r = lisp_load_string(
+            "(define loc1 #f)\n"
+            "(guard (e (#t (set! loc1 (error-object-location e))))\n"
+            "  (error \"boom\"))\n"
+            "loc1");
+        value port = make_string_output_port();
+        lisp_write(r, port, 0);
+        char actual[64];
+        uint32_t n = PORT_BUF(port) == S_NIL ? 0 : (uint32_t)PORT_LEN(port);
+        if (n > sizeof(actual) - 1)
+            n = sizeof(actual) - 1;
+        if (n)
+            memcpy(actual, BV_BYTES(PORT_BUF(port)), n);
+        actual[n] = '\0';
+        test_check("multi-line error location", strcmp(actual, "(#f 2 1)") == 0);
+    }
 }
